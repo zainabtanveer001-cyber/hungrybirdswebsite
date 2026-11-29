@@ -529,6 +529,7 @@ module.exports = {
   createRateLimiter,
   getClientIp,
   isAllowedOrigin,
+  parseFirestoreRestValue,
   sanitizeKnowledge,
   fetchServerAiKnowledge,
   validateAndSanitizeInput,

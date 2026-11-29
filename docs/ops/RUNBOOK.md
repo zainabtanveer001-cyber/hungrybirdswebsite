@@ -83,6 +83,27 @@ Until `GEMINI_API_KEY` is added in Vercel, `/api/chat` returns `503 AI_NOT_CONFI
    - Trigger a **Redeploy** in Vercel → Deployments so the serverless runtime loads `GEMINI_API_KEY`.
    - Open the live site, tap **Ask AI** (bottom-left), tap **Meal under Rs. 1,000**, and confirm the header pill switches to **Gemini AI** (or seamlessly to **Menu helper** if Google free-tier `429` rate limit is hit).
 
+### 4c. Configure Email OTP Login (Custom SMTP + Firebase Service Account)
+
+Customer sign-in on `index.html` uses passwordless 6-digit email codes via `/api/auth/send-code` and `/api/auth/verify-code` ([admin.html](../../admin.html) stays on email/password).
+
+1. **Generate a Firebase Service Account Key:**
+   - Open **Firebase Console → Project Settings (`hungry-birds-3e16f`) → Service Accounts → Generate new private key**.
+   - Copy the downloaded JSON content (or its individual `client_email` and `private_key` values). Never commit this file or key to git.
+2. **Add Vercel Environment Variables (Production + Preview):**
+   - `OTP_SECRET` — random secret string (32+ characters) used for HMAC hashing OTPs and rate-limit keys.
+   - `FIREBASE_SERVICE_ACCOUNT_JSON` — full JSON from step 1 (or set `FIREBASE_CLIENT_EMAIL` and `FIREBASE_PRIVATE_KEY` individually).
+   - `SMTP_HOST` — outgoing SMTP hostname for your `contact@hungerbirds.rest` mailbox.
+   - `SMTP_PORT` — `465` (SSL) or `587` (STARTTLS).
+   - `SMTP_SECURE` — `true` for port `465`, `false` for port `587`.
+   - `SMTP_USER` — `contact@hungerbirds.rest`
+   - `SMTP_PASS` — mailbox SMTP password.
+   - `SMTP_FROM` — `"Hungry Birds <contact@hungerbirds.rest>"`
+3. **Publish Updated `firestore.rules`:**
+   - Deploy or paste [firestore.rules](../../firestore.rules) into Firebase Console so `authOtps`/`authRateLimits` are locked server-only (`allow read, write: if false;`) and customer order/loyalty/coupon writes require verified email tokens (`email_verified == true`).
+4. **Redeploy & Verify:**
+   - Redeploy Vercel after saving all environment variables, click **Login**, request a 6-digit code to a customer email, and confirm entering the code signs in cleanly without affecting `admin.html`.
+
 ---
 
 ## 5. Cloud Console Hardening (Manual Console Steps)

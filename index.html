@@ -1129,7 +1129,7 @@
                             text-brand-espresso
                         "
                     >
-                        Welcome Back
+                        Sign In with Email
                     </h2>
 
                 </div>
@@ -1137,6 +1137,7 @@
 
                 <button
                     id="closeAuthModal"
+                    type="button"
                     class="
                         w-10
                         h-10
@@ -1163,13 +1164,36 @@
 
             </div>
 
+            <p id="authSubtitle" class="text-sm text-brand-muted mb-5">
+                Enter your email and we&apos;ll send a 6-digit login code. No password needed.
+            </p>
 
-            <!-- Auth Form -->
+            <div
+                id="authStatusMsg"
+                role="status"
+                aria-live="polite"
+                class="hidden mb-4 rounded-2xl px-4 py-3 text-xs font-semibold"
+            ></div>
+
+
+            <!-- Step 1: Request 6-digit Email Code -->
 
             <form
                 id="authForm"
                 class="space-y-4"
             >
+
+                <!-- Honeypot field against naive bots -->
+
+                <input
+                    type="text"
+                    id="authWebsite"
+                    name="website"
+                    tabindex="-1"
+                    autocomplete="off"
+                    aria-hidden="true"
+                    class="hidden"
+                >
 
                 <!-- Email -->
 
@@ -1184,7 +1208,7 @@
                             block
                         "
                     >
-                        Email
+                        Email Address
                     </span>
 
                     <input
@@ -1212,8 +1236,50 @@
 
                 </label>
 
+                <!-- Send Code -->
 
-                <!-- Password -->
+                <button
+                    type="submit"
+                    id="authSendCodeBtn"
+                    class="
+                        w-full
+                        bg-brand-red
+                        text-white
+                        font-bold
+                        py-3.5
+                        rounded-2xl
+                        hover:bg-brand-redDark
+                        transition-all
+                        shadow-glow
+                        hover:-translate-y-0.5
+                        pressable
+                    "
+                >
+                    Send Login Code
+                </button>
+
+            </form>
+
+
+            <!-- Step 2: Enter 6-digit Code -->
+
+            <form
+                id="authCodeForm"
+                class="space-y-4 hidden"
+            >
+
+                <div class="flex items-center justify-between gap-2 rounded-2xl border border-brand-sand bg-brand-cream/60 px-4 py-2.5 text-xs">
+                    <span class="truncate font-semibold text-brand-espresso">
+                        Code sent to <span id="authCodeEmailLabel"></span>
+                    </span>
+                    <button
+                        type="button"
+                        id="authChangeEmailBtn"
+                        class="shrink-0 font-bold text-brand-red hover:underline"
+                    >
+                        Change email
+                    </button>
+                </div>
 
                 <label class="block">
 
@@ -1226,15 +1292,17 @@
                             block
                         "
                     >
-                        Password
+                        6-Digit Login Code
                     </span>
 
                     <input
-                        type="password"
-                        id="authPassword"
-                        autocomplete="current-password"
-                        minlength="6"
-                        placeholder="Your password (min 6 characters)"
+                        type="text"
+                        id="authCode"
+                        inputmode="numeric"
+                        autocomplete="one-time-code"
+                        maxlength="6"
+                        pattern="[0-9]{6}"
+                        placeholder="000000"
                         required
                         class="
                             w-full
@@ -1250,27 +1318,19 @@
                             focus:border-brand-red
                             outline-none
                             transition-all
+                            text-center
+                            text-2xl
+                            font-extrabold
+                            tracking-[0.4em]
+                            text-brand-espresso
                         "
                     >
 
                 </label>
 
-                <div class="text-right">
-                    <button
-                        type="button"
-                        id="forgotPasswordBtn"
-                        class="text-xs font-semibold text-brand-red hover:underline"
-                    >
-                        Forgot password?
-                    </button>
-                </div>
-
-
-                <!-- Submit -->
-
                 <button
                     type="submit"
-                    id="authSubmitBtn"
+                    id="authVerifyCodeBtn"
                     class="
                         w-full
                         bg-brand-red
@@ -1285,42 +1345,21 @@
                         pressable
                     "
                 >
-                    Sign In
+                    Verify &amp; Sign In
                 </button>
 
+                <div class="flex items-center justify-between gap-2 pt-1 text-xs text-brand-muted">
+                    <span>Check spam/junk if missing.</span>
+                    <button
+                        type="button"
+                        id="authResendCodeBtn"
+                        class="shrink-0 font-bold text-brand-red hover:underline disabled:opacity-50 disabled:cursor-not-allowed"
+                    >
+                        Resend code
+                    </button>
+                </div>
+
             </form>
-
-
-            <!-- Toggle -->
-
-            <p
-                class="
-                    text-center
-                    text-sm
-                    text-brand-muted
-                    mt-5
-                "
-            >
-
-                <span
-                    id="authToggleText"
-                >
-                    New customer?
-                </span>
-
-                <a
-                    href="#"
-                    id="toggleAuthMode"
-                    class="
-                        text-brand-red
-                        font-semibold
-                        hover:underline
-                    "
-                >
-                    Create an account
-                </a>
-
-            </p>
 
         </div>
 

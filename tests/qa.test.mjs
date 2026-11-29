@@ -531,7 +531,10 @@ test('US-3 / US-8 | TC-039 [AUD-014 / AUD-015 / AUD-022]: JS modules parse clean
   assert.equal(appJs.includes('Attempting to create order with data'), false);
 
   const { getFriendlyAuthError } = loadAppLogic();
-  assert.equal(getFriendlyAuthError({ code: 'auth/wrong-password' }), 'Invalid email or password.');
+  assert.equal(
+    getFriendlyAuthError({ code: 'auth/invalid-custom-token' }),
+    'Login session could not be verified. Please request a new code.'
+  );
   assert.equal(getFriendlyAuthError({ message: 'Firebase: internal secret stack' }), 'Authentication failed. Please try again.');
 });
 
@@ -566,9 +569,9 @@ test('US-7 | TC-040: firestore.rules preserves all 16 POS collections, uppercase
   assert.equal(rulesText.includes("orderId == 'setting_ownerPinHash' ? isAdmin() : isStaff()"), true);
 });
 
-test('US-8 | TC-041: sw-register.js heals legacy pre-v14 caches before module boot, sw.js v14 skips cross-origin & /api/ requests, and vercel.json omits conflicting outputDirectory', () => {
+test('US-8 | TC-041: sw-register.js heals legacy pre-v15 caches before module boot, sw.js v15 skips cross-origin & /api/ requests, and vercel.json omits conflicting outputDirectory', () => {
   const swRegisterJs = readRepoFile('sw-register.js');
-  assert.equal(swRegisterJs.includes('hungrybirds-cache-v14'), true);
+  assert.equal(swRegisterJs.includes('hungrybirds-cache-v15'), true);
   assert.equal(swRegisterJs.includes('caches.delete'), true);
   assert.equal(swRegisterJs.includes('reg.unregister()'), true);
   assert.equal(swRegisterJs.includes('updateViaCache: "none"'), true);
@@ -577,7 +580,7 @@ test('US-8 | TC-041: sw-register.js heals legacy pre-v14 caches before module bo
   const appModIdx = indexHtml.indexOf('src="appwebsite.js"');
   assert.equal(swRegIdx !== -1 && swRegIdx < appModIdx, true, 'sw-register.js must load before appwebsite.js in index.html');
 
-  assert.equal(swJs.includes("CACHE_NAME = 'hungrybirds-cache-v14'"), true);
+  assert.equal(swJs.includes("CACHE_NAME = 'hungrybirds-cache-v15'"), true);
   assert.equal(swJs.includes('url.origin !== self.location.origin'), true);
   assert.equal(swJs.includes("url.pathname.startsWith('/api/')"), true);
   assert.equal(swJs.includes("cache: 'no-cache'"), true);
@@ -586,7 +589,7 @@ test('US-8 | TC-041: sw-register.js heals legacy pre-v14 caches before module bo
 
   const headerSources = (vercelJson.headers || []).map((h) => h.source);
   assert.equal(headerSources.some((s) => s.includes('(sw|sw-register)')), false, 'vercel.json should use literal SW route paths rather than regex alternation');
-  for (const literalPath of ['/api/chat', '/ai-assistant.js', '/sw.js', '/sw-register.js', '/appwebsite.js', '/adminwebsite.js', '/index.html', '/']) {
+  for (const literalPath of ['/api/chat', '/api/auth/send-code', '/api/auth/verify-code', '/ai-assistant.js', '/sw.js', '/sw-register.js', '/appwebsite.js', '/adminwebsite.js', '/index.html', '/']) {
     const rule = (vercelJson.headers || []).find((h) => h.source === literalPath);
     assert.ok(rule, `Missing explicit Cache-Control header rule for ${literalPath} in vercel.json`);
     assert.equal(
@@ -1311,4 +1314,523 @@ test('US-5 / US-7 / QA-SEC | TC-054: Security hardening blocks origin/IP spoofin
   const robotsTxt = readRepoFile('robots.txt');
   assert.equal(robotsTxt.includes('Disallow: /admin.html'), true);
   assert.equal(robotsTxt.includes('Disallow: /api/'), true);
+});
+
+// =====================================================================
+// 10. Passwordless 6-Digit Email OTP Authentication Tests
+// =====================================================================
+
+test('US-AUTH-1..3 | TC-055: /api/auth/send-code and /api/auth/verify-code enforce origin, honeypot, admin blocks, OTP hashing, rate limits, replay guard, and RS256 Firebase custom tokens', async () => {
+  const crypto = await import('node:crypto');
+  const { createRequire } = await import('node:module');
+  const require = createRequire(import.meta.url);
+
+  const { createSendCodeHandler } = require('../api/auth/send-code.js');
+  const { createVerifyCodeHandler } = require('../api/auth/verify-code.js');
+  const {
+    buildOtpEmailContent,
+    getSmtpConfig,
+    toFirestoreFields,
+    fromFirestoreDoc,
+    clearAccessTokenCache,
+  } = require('../api/_lib/email-otp.js');
+
+  clearAccessTokenCache();
+
+  const { privateKey, publicKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+  const privatePem = privateKey.export({ type: 'pkcs8', format: 'pem' });
+  const publicPem = publicKey.export({ type: 'spki', format: 'pem' });
+
+  const serviceAccountObj = {
+    project_id: 'hungry-birds-3e16f',
+    client_email: 'otp-qa-runner@hungry-birds-3e16f.iam.gserviceaccount.com',
+    private_key: privatePem,
+  };
+
+  const env = {
+    OTP_SECRET: 'test-otp-hmac-secret-at-least-32-chars!!',
+    FIREBASE_SERVICE_ACCOUNT_JSON: JSON.stringify(serviceAccountObj),
+    SMTP_HOST: 'smtp.example.test',
+    SMTP_PORT: '465',
+    SMTP_SECURE: 'true',
+    SMTP_USER: 'contact@hungerbirds.rest',
+    SMTP_PASS: 'smtp-app-password',
+  };
+
+  const smtpParsed = getSmtpConfig(env);
+  assert.equal(smtpParsed?.host, 'smtp.example.test');
+  assert.equal(smtpParsed?.port, 465);
+  assert.equal(smtpParsed?.secure, true);
+
+  const emailPreview = buildOtpEmailContent('482913');
+  assert.equal(emailPreview.subject.includes('482913'), true);
+  assert.equal(emailPreview.text.includes('10 minutes'), true);
+  assert.equal(emailPreview.html.includes('482913'), true);
+
+  // Stateful mock Firestore & Firebase Auth REST backend
+  const docs = new Map();
+  const authUsers = new Map();
+  let uidSeq = 1;
+  let updateSeq = 1;
+  let forceNextConflict = false;
+
+  // Seed staff user & legacy unverified customer
+  authUsers.set('staff-cashier@example.com', {
+    localId: 'uid_staff_cashier',
+    email: 'staff-cashier@example.com',
+    emailVerified: true,
+  });
+  docs.set('users/uid_staff_cashier', {
+    fields: { role: 'CASHIER', active: true },
+    updateTime: '2026-11-29T00:00:01.000Z',
+  });
+
+  authUsers.set('admin-claim@example.com', {
+    localId: 'uid_admin_claim',
+    email: 'admin-claim@example.com',
+    emailVerified: true,
+    customAttributes: JSON.stringify({ admin: true }),
+  });
+
+  authUsers.set('bob@example.com', {
+    localId: 'uid_legacy_bob',
+    email: 'bob@example.com',
+    emailVerified: false,
+  });
+
+  const mockFetch = async (url, init = {}) => {
+    const parsedUrl = new URL(url);
+
+    if (url === 'https://oauth2.googleapis.com/token') {
+      const form = new URLSearchParams(String(init.body || ''));
+      const assertion = form.get('assertion') || '';
+      const [hdrB64, bodyB64, sigB64] = assertion.split('.');
+      const verifier = crypto.createVerify('RSA-SHA256');
+      verifier.update(`${hdrB64}.${bodyB64}`);
+      verifier.end();
+      const validSig = verifier.verify(publicPem, Buffer.from(sigB64, 'base64url'));
+      assert.equal(validSig, true, 'OAuth JWT assertion must be signed with service account key');
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return { access_token: 'mock-google-token', expires_in: 3600 };
+        },
+      };
+    }
+
+    if (parsedUrl.hostname === 'firestore.googleapis.com') {
+      assert.equal(init.headers?.Authorization, 'Bearer mock-google-token');
+      const marker = '/documents/';
+      const docKey = decodeURIComponent(parsedUrl.pathname.slice(parsedUrl.pathname.indexOf(marker) + marker.length));
+
+      if (init.method === 'GET') {
+        const stored = docs.get(docKey);
+        if (!stored) {
+          return { ok: false, status: 404, async json() { return {}; } };
+        }
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              fields: toFirestoreFields(stored.fields),
+              updateTime: stored.updateTime,
+            };
+          },
+        };
+      }
+
+      if (init.method === 'PATCH') {
+        if (forceNextConflict && docKey.startsWith('authOtps/')) {
+          forceNextConflict = false;
+          return { ok: false, status: 409, async text() { return 'ABORTED'; } };
+        }
+        const expectedUpdateTime = parsedUrl.searchParams.get('currentDocument.updateTime');
+        const current = docs.get(docKey);
+        if (expectedUpdateTime && (!current || current.updateTime !== expectedUpdateTime)) {
+          return { ok: false, status: 409, async text() { return 'FAILED_PRECONDITION'; } };
+        }
+        const rawJson = JSON.parse(String(init.body || '{}'));
+        const decoded = fromFirestoreDoc(rawJson);
+        const nextTime = `2026-11-29T00:00:${String(++updateSeq).padStart(2, '0')}.000Z`;
+        docs.set(docKey, { fields: decoded.fields, updateTime: nextTime });
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return { updateTime: nextTime };
+          },
+        };
+      }
+    }
+
+    if (parsedUrl.hostname === 'identitytoolkit.googleapis.com') {
+      assert.equal(init.headers?.Authorization, 'Bearer mock-google-token');
+      const body = JSON.parse(String(init.body || '{}'));
+
+      if (parsedUrl.pathname.endsWith('/accounts:lookup')) {
+        const lookupEmail = String(body.email?.[0] || '').toLowerCase();
+        const found = authUsers.get(lookupEmail);
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return { users: found ? [found] : [] };
+          },
+        };
+      }
+
+      if (parsedUrl.pathname.endsWith('/accounts')) {
+        const newEmail = String(body.email || '').toLowerCase();
+        assert.equal(body.emailVerified, true);
+        const created = {
+          localId: `uid_new_${uidSeq++}`,
+          email: newEmail,
+          emailVerified: true,
+        };
+        authUsers.set(newEmail, created);
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return created;
+          },
+        };
+      }
+
+      if (parsedUrl.pathname.endsWith('/accounts:update')) {
+        const uid = String(body.localId || '');
+        for (const [k, u] of authUsers.entries()) {
+          if (u.localId === uid) {
+            authUsers.set(k, { ...u, emailVerified: Boolean(body.emailVerified) });
+            return {
+              ok: true,
+              status: 200,
+              async json() {
+                return authUsers.get(k);
+              },
+            };
+          }
+        }
+      }
+    }
+
+    throw new Error(`Unexpected fetch URL in OTP test: ${url}`);
+  };
+
+  let fakeNow = Date.UTC(2026, 10, 29, 1, 0, 0);
+  let nextOtp = '739104';
+  let failNextSmtp = false;
+  const sentEmails = [];
+
+  const sendHandler = createSendCodeHandler({
+    fetchImpl: mockFetch,
+    env,
+    nowFn: () => fakeNow,
+    otpGenerator: () => nextOtp,
+    sendMailImpl: async ({ to, code }) => {
+      if (failNextSmtp) {
+        failNextSmtp = false;
+        throw new Error('SMTP connection refused');
+      }
+      sentEmails.push({ to, code });
+    },
+  });
+
+  const verifyHandler = createVerifyCodeHandler({
+    fetchImpl: mockFetch,
+    env,
+    nowFn: () => fakeNow,
+  });
+
+  const sameOriginHeaders = (ip = '203.0.113.20') => ({
+    host: 'hungrybirds.pk',
+    origin: 'https://hungrybirds.pk',
+    'x-real-ip': ip,
+  });
+
+  // 1. Method & Origin guards + Unconfigured env
+  const getRes = createMockRes();
+  await sendHandler({ method: 'GET', headers: sameOriginHeaders() }, getRes);
+  assert.equal(getRes.statusCode, 405);
+
+  const crossOriginRes = createMockRes();
+  await verifyHandler(
+    {
+      method: 'POST',
+      headers: { host: 'hungrybirds.pk', origin: 'https://evil.example' },
+      body: { email: 'alice@example.com', code: '123456' },
+    },
+    crossOriginRes
+  );
+  assert.equal(crossOriginRes.statusCode, 403);
+
+  const noEnvSend = createSendCodeHandler({ env: {} });
+  const unconfRes = createMockRes();
+  await noEnvSend(
+    { method: 'POST', headers: sameOriginHeaders(), body: { email: 'alice@example.com' } },
+    unconfRes
+  );
+  assert.equal(unconfRes.statusCode, 503);
+
+  // 2. Email validation & Admin/Staff blocks
+  const badEmailRes = createMockRes();
+  await sendHandler(
+    { method: 'POST', headers: sameOriginHeaders(), body: { email: "bad\r\nbcc@example.com" } },
+    badEmailRes
+  );
+  assert.equal(badEmailRes.statusCode, 400);
+
+  for (const blockedEmail of ['owner@hungrybirds.com', 'rehan@hungrybirds-pos.local', 'staff-cashier@example.com', 'admin-claim@example.com']) {
+    const resSend = createMockRes();
+    await sendHandler(
+      { method: 'POST', headers: sameOriginHeaders('203.0.113.21'), body: { email: blockedEmail } },
+      resSend
+    );
+    assert.equal(resSend.statusCode, 403, `Expected 403 for blocked staff/admin email ${blockedEmail}`);
+    assert.equal(resSend.body?.error, 'ADMIN_USE_PORTAL');
+  }
+
+  const blockedVerify = createMockRes();
+  await verifyHandler(
+    { method: 'POST', headers: sameOriginHeaders(), body: { email: 'owner@hungrybirds.com', code: '123456' } },
+    blockedVerify
+  );
+  assert.equal(blockedVerify.statusCode, 403);
+
+  // 3. Honeypot returns 200 silently without writing Firestore or sending SMTP
+  const honeyRes = createMockRes();
+  await sendHandler(
+    {
+      method: 'POST',
+      headers: sameOriginHeaders(),
+      body: { email: 'bot@example.com', website: 'https://spam-link.example' },
+    },
+    honeyRes
+  );
+  assert.equal(honeyRes.statusCode, 200);
+  assert.equal(sentEmails.length, 0);
+
+  // 4. Send valid OTP -> check stored hash hides raw code & email sent
+  const sendOkRes = createMockRes();
+  await sendHandler(
+    { method: 'POST', headers: sameOriginHeaders('203.0.113.30'), body: { email: 'Alice@Example.com' } },
+    sendOkRes
+  );
+  assert.equal(sendOkRes.statusCode, 200);
+  assert.equal(sentEmails.length, 1);
+  assert.deepEqual(sentEmails[0], { to: 'alice@example.com', code: '739104' });
+
+  for (const [key, stored] of docs.entries()) {
+    if (key.startsWith('authOtps/')) {
+      assert.equal(JSON.stringify(stored.fields).includes('739104'), false, 'Plaintext OTP must never be stored in Firestore');
+    }
+  }
+
+  // 5. Resend within 60s triggers 429 cooldown
+  const cooldownRes = createMockRes();
+  await sendHandler(
+    { method: 'POST', headers: sameOriginHeaders('203.0.113.30'), body: { email: 'alice@example.com' } },
+    cooldownRes
+  );
+  assert.equal(cooldownRes.statusCode, 429);
+  assert.equal(cooldownRes.body?.error, 'COOLDOWN_ACTIVE');
+  assert.ok(Number(cooldownRes.headers['Retry-After']) > 0);
+
+  // 6. Wrong codes count attempts and lock on 5th miss
+  for (let attempt = 1; attempt <= 4; attempt++) {
+    const wrongRes = createMockRes();
+    await verifyHandler(
+      { method: 'POST', headers: sameOriginHeaders('203.0.113.30'), body: { email: 'alice@example.com', code: '000000' } },
+      wrongRes
+    );
+    assert.equal(wrongRes.statusCode, 400);
+    assert.equal(wrongRes.body?.remainingAttempts, 5 - attempt);
+  }
+
+  const fifthWrongRes = createMockRes();
+  await verifyHandler(
+    { method: 'POST', headers: sameOriginHeaders('203.0.113.30'), body: { email: 'alice@example.com', code: '000000' } },
+    fifthWrongRes
+  );
+  assert.equal(fifthWrongRes.statusCode, 429);
+  assert.equal(fifthWrongRes.body?.error, 'TOO_MANY_ATTEMPTS');
+
+  // Even the real code cannot succeed once locked on 5th miss
+  const lockedValidRes = createMockRes();
+  await verifyHandler(
+    { method: 'POST', headers: sameOriginHeaders('203.0.113.30'), body: { email: 'alice@example.com', code: '739104' } },
+    lockedValidRes
+  );
+  assert.equal(lockedValidRes.statusCode, 400);
+
+  // 7. Expiry check (after 10 minutes)
+  fakeNow += 61_000;
+  nextOtp = '551122';
+  const send2Res = createMockRes();
+  await sendHandler(
+    { method: 'POST', headers: sameOriginHeaders('203.0.113.30'), body: { email: 'alice@example.com' } },
+    send2Res
+  );
+  assert.equal(send2Res.statusCode, 200);
+
+  fakeNow += 10 * 60 * 1000 + 1000; // Expired by 1s
+  const expiredRes = createMockRes();
+  await verifyHandler(
+    { method: 'POST', headers: sameOriginHeaders('203.0.113.30'), body: { email: 'alice@example.com', code: '551122' } },
+    expiredRes
+  );
+  assert.equal(expiredRes.statusCode, 400);
+  assert.equal(expiredRes.body?.error, 'INVALID_OR_EXPIRED_CODE');
+
+  // 8. SMTP failure rollback lets user retry immediately without 60s lock
+  fakeNow += 61_000;
+  nextOtp = '662233';
+  failNextSmtp = true;
+  const smtpFailRes = createMockRes();
+  await sendHandler(
+    { method: 'POST', headers: sameOriginHeaders('203.0.113.30'), body: { email: 'alice@example.com' } },
+    smtpFailRes
+  );
+  assert.equal(smtpFailRes.statusCode, 502);
+  assert.equal(smtpFailRes.body?.error, 'EMAIL_DELIVERY_FAILED');
+
+  const retryImmediateRes = createMockRes();
+  await sendHandler(
+    { method: 'POST', headers: sameOriginHeaders('203.0.113.30'), body: { email: 'alice@example.com' } },
+    retryImmediateRes
+  );
+  assert.equal(retryImmediateRes.statusCode, 200);
+
+  // 9. Optimistic concurrency conflict during verify (409) rejects replay
+  forceNextConflict = true;
+  const conflictVerify = createMockRes();
+  await verifyHandler(
+    { method: 'POST', headers: sameOriginHeaders('203.0.113.30'), body: { email: 'alice@example.com', code: '662233' } },
+    conflictVerify
+  );
+  assert.equal(conflictVerify.statusCode, 400);
+  assert.equal(conflictVerify.body?.error, 'INVALID_OR_EXPIRED_CODE');
+
+  // 10. Successful verification creates verified Firebase user and mints valid RS256 Custom Token
+  const verifyOkRes = createMockRes();
+  await verifyHandler(
+    { method: 'POST', headers: sameOriginHeaders('203.0.113.30'), body: { email: 'alice@example.com', code: '662233' } },
+    verifyOkRes
+  );
+  assert.equal(verifyOkRes.statusCode, 200);
+  assert.equal(verifyOkRes.body?.ok, true);
+  assert.equal(verifyOkRes.body?.email, 'alice@example.com');
+  assert.equal(authUsers.get('alice@example.com')?.emailVerified, true);
+
+  const customToken = String(verifyOkRes.body?.customToken || '');
+  const [ctHdr, ctBody, ctSig] = customToken.split('.');
+  assert.ok(ctHdr && ctBody && ctSig);
+  const ctVerifier = crypto.createVerify('RSA-SHA256');
+  ctVerifier.update(`${ctHdr}.${ctBody}`);
+  ctVerifier.end();
+  assert.equal(ctVerifier.verify(publicPem, Buffer.from(ctSig, 'base64url')), true);
+  const ctClaims = JSON.parse(Buffer.from(ctBody, 'base64url').toString('utf8'));
+  assert.equal(ctClaims.uid, authUsers.get('alice@example.com')?.localId);
+  assert.equal(ctClaims.iss, serviceAccountObj.client_email);
+  assert.equal(ctClaims.sub, serviceAccountObj.client_email);
+  assert.equal(ctClaims.email_verified, undefined, 'Custom token must not put reserved email_verified claim directly in token payload');
+
+  // Reusing the consumed code must fail
+  const replayRes = createMockRes();
+  await verifyHandler(
+    { method: 'POST', headers: sameOriginHeaders('203.0.113.30'), body: { email: 'alice@example.com', code: '662233' } },
+    replayRes
+  );
+  assert.equal(replayRes.statusCode, 400);
+
+  // 11. Per-email 15-min limit (3 max in 15m -> verify 4th fast attempt fails with 429)
+  fakeNow += 65_000;
+  for (let idx = 1; idx <= 3; idx++) {
+    nextOtp = String(100000 + idx);
+    const r = createMockRes();
+    await sendHandler(
+      { method: 'POST', headers: sameOriginHeaders('203.0.113.31'), body: { email: 'limit-test@example.com' } },
+      r
+    );
+    assert.equal(r.statusCode, 200);
+    fakeNow += 65_000;
+  }
+  const emailLimitRes = createMockRes();
+  await sendHandler(
+    { method: 'POST', headers: sameOriginHeaders('203.0.113.31'), body: { email: 'limit-test@example.com' } },
+    emailLimitRes
+  );
+  assert.equal(emailLimitRes.statusCode, 429);
+  assert.equal(emailLimitRes.body?.error, 'RATE_LIMITED');
+
+  // 12. Existing legacy unverified user links to same UID and flips emailVerified = true
+  nextOtp = '918273';
+  const bobSend = createMockRes();
+  await sendHandler(
+    { method: 'POST', headers: sameOriginHeaders('203.0.113.40'), body: { email: 'bob@example.com' } },
+    bobSend
+  );
+  assert.equal(bobSend.statusCode, 200);
+
+  const bobVerify = createMockRes();
+  await verifyHandler(
+    { method: 'POST', headers: sameOriginHeaders('203.0.113.40'), body: { email: 'bob@example.com', code: '918273' } },
+    bobVerify
+  );
+  assert.equal(bobVerify.statusCode, 200);
+  const bobClaims = JSON.parse(Buffer.from(bobVerify.body.customToken.split('.')[1], 'base64url').toString('utf8'));
+  assert.equal(bobClaims.uid, 'uid_legacy_bob');
+  assert.equal(authUsers.get('bob@example.com')?.emailVerified, true);
+
+  clearAccessTokenCache();
+});
+
+test('US-AUTH-1 / US-7 | TC-056: Firestore rules enforce email_verified on customer writes while preserving POS/staff, and UI uses passwordless OTP', () => {
+  assert.equal(rulesText.includes('function isEmailVerified()'), true);
+  assert.equal(rulesText.includes("request.auth.token.get('email_verified', false) == true"), true);
+  assert.equal(/match\s+\/authOtps\/\{docId\}[\s\S]*?allow\s+read,\s*write:\s*if\s+false;/.test(rulesText), true);
+  assert.equal(/match\s+\/authRateLimits\/\{docId\}[\s\S]*?allow\s+read,\s*write:\s*if\s+false;/.test(rulesText), true);
+
+  const onlineOrdersBlock = rulesText.match(/match\s+\/onlineOrders\/\{orderId\}[\s\S]*?\n\s{8}\}/)?.[0] || '';
+  assert.equal(onlineOrdersBlock.includes('allow create: if isStaff() || (\n                isEmailVerified()'), true);
+
+  const trackingBlock = rulesText.match(/match\s+\/orderTracking\/\{orderId\}[\s\S]*?\n\s{8}\}/)?.[0] || '';
+  assert.equal(trackingBlock.includes('isStaff() || (\n                isEmailVerified()'), true);
+
+  const usersBlock = rulesText.match(/match\s+\/users\/\{userId\}[\s\S]*?\n\s{8}\}/)?.[0] || '';
+  assert.equal(usersBlock.includes('allow create: if isAdmin() || (\n                isEmailVerified()'), true);
+  assert.equal(usersBlock.includes('allow update: if isAdmin() || (\n                isEmailVerified()'), true);
+
+  const couponsBlock = rulesText.match(/match\s+\/coupons\/\{couponId\}[\s\S]*?\n\s{8}\}/)?.[0] || '';
+  assert.equal(couponsBlock.includes('allow update: if isAdmin() || (\n                isEmailVerified()'), true);
+
+  // Storefront HTML & JS use passwordless 2-step OTP without passwords
+  for (const id of ['authForm', 'authEmail', 'authWebsite', 'authSendCodeBtn', 'authCodeForm', 'authCode', 'authVerifyCodeBtn', 'authResendCodeBtn', 'authChangeEmailBtn', 'authStatusMsg']) {
+    assert.equal(indexHtml.includes(`id="${id}"`), true, `Missing OTP auth element #${id} in index.html`);
+  }
+  assert.equal(indexHtml.includes('autocomplete="one-time-code"'), true);
+  assert.equal(indexHtml.includes('id="authPassword"'), false, 'Legacy password field should be removed from storefront #authModal');
+  assert.equal(indexHtml.includes('id="forgotPasswordBtn"'), false);
+  assert.equal(indexHtml.includes('id="toggleAuthMode"'), false);
+
+  assert.equal(appJs.includes('signInWithCustomToken'), true);
+  assert.equal(appJs.includes('/api/auth/send-code'), true);
+  assert.equal(appJs.includes('/api/auth/verify-code'), true);
+  assert.equal(appJs.includes('!currentUser.emailVerified && !isStaffEmail('), true);
+  assert.equal(appJs.includes('signInWithEmailAndPassword'), false);
+  assert.equal(appJs.includes('createUserWithEmailAndPassword'), false);
+
+  // Admin portal remains untouched on email/password
+  assert.equal(adminHtml.includes('id="adminLoginForm"'), true);
+  assert.equal(adminJs.includes('signInWithEmailAndPassword'), true);
+
+  // Env & Runbook documentation
+  const envExample = readRepoFile('.env.example');
+  for (const key of ['OTP_SECRET=', 'SMTP_HOST=', 'SMTP_USER=', 'SMTP_PASS=', 'FIREBASE_SERVICE_ACCOUNT_JSON=']) {
+    assert.equal(envExample.includes(key), true, `Missing ${key} in .env.example`);
+  }
+  const runbook = readRepoFile('docs/ops/RUNBOOK.md');
+  assert.equal(runbook.includes('Configure Email OTP Login'), true);
 });

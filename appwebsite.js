@@ -2,9 +2,7 @@
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-app.js";
 import {
     getAuth,
-    signInWithEmailAndPassword,
-    createUserWithEmailAndPassword,
-    sendPasswordResetEmail,
+    signInWithCustomToken,
     onAuthStateChanged,
     signOut
 } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-auth.js";
@@ -54,7 +52,10 @@ const db = createFirestoreClient(app);
 // ===== State =====
 let currentUser = null;
 let cart = [];
-let isLoginMode = true;
+let otpEmail = "";
+let otpCooldownUntil = 0;
+let otpCooldownTimer = null;
+let pendingPostAuthAction = null;
 let currentOrderType = "DELIVERY";
 let toastTimer = null;
 let appliedCoupon = null;
@@ -150,19 +151,20 @@ function getSafeUrl(url) {
     return "";
 }
 
+const STAFF_EMAILS = new Set(["owner@hungrybirds.com", "rehan@hungrybirds-pos.local"]);
+
+function isStaffEmail(email) {
+    const normalized = String(email || "").trim().toLowerCase();
+    return STAFF_EMAILS.has(normalized) || normalized.endsWith(".local");
+}
+
 function getFriendlyAuthError(error) {
     const code = error?.code || "";
-    if (["auth/invalid-credential", "auth/wrong-password", "auth/user-not-found"].includes(code)) {
-        return "Invalid email or password.";
+    if (["auth/invalid-custom-token", "auth/custom-token-mismatch"].includes(code)) {
+        return "Login session could not be verified. Please request a new code.";
     }
-    if (code === "auth/email-already-in-use") {
-        return "An account with this email already exists.";
-    }
-    if (code === "auth/weak-password") {
-        return "Password must be at least 6 characters.";
-    }
-    if (code === "auth/invalid-email") {
-        return "Please enter a valid email address.";
+    if (code === "auth/user-disabled") {
+        return "This account has been disabled. Contact support.";
     }
     if (code === "auth/too-many-requests") {
         return "Too many attempts. Please wait a moment and try again.";
@@ -171,6 +173,158 @@ function getFriendlyAuthError(error) {
         return "Network error. Please check your connection.";
     }
     return "Authentication failed. Please try again.";
+}
+
+function setAuthStatus(message = "", isError = false) {
+    const box = $("authStatusMsg");
+    if (!box) return;
+    if (!message) {
+        box.textContent = "";
+        box.className = "hidden mb-4 rounded-2xl px-4 py-3 text-xs font-semibold";
+        return;
+    }
+    box.textContent = message;
+    box.className = isError
+        ? "mb-4 rounded-2xl px-4 py-3 text-xs font-semibold bg-red-50 text-red-700 border border-red-200"
+        : "mb-4 rounded-2xl px-4 py-3 text-xs font-semibold bg-emerald-50 text-emerald-800 border border-emerald-200";
+}
+
+function stopOtpCooldownTimer() {
+    if (otpCooldownTimer) {
+        clearInterval(otpCooldownTimer);
+        otpCooldownTimer = null;
+    }
+}
+
+function updateResendButtonUi() {
+    const btn = $("authResendCodeBtn");
+    if (!btn) return;
+    const remainingMs = otpCooldownUntil - Date.now();
+    if (remainingMs > 0) {
+        const secs = Math.ceil(remainingMs / 1000);
+        btn.disabled = true;
+        btn.textContent = `Resend code (${secs}s)`;
+    } else {
+        btn.disabled = false;
+        btn.textContent = "Resend code";
+        stopOtpCooldownTimer();
+    }
+}
+
+function startOtpCooldown(seconds = 60) {
+    stopOtpCooldownTimer();
+    const waitSeconds = Math.max(1, Number(seconds) || 60);
+    otpCooldownUntil = Date.now() + waitSeconds * 1000;
+    updateResendButtonUi();
+    otpCooldownTimer = setInterval(updateResendButtonUi, 1000);
+}
+
+function showAuthStepCode(email) {
+    otpEmail = email;
+    if ($("authCodeEmailLabel")) $("authCodeEmailLabel").textContent = email;
+    if ($("authTitle")) $("authTitle").textContent = "Enter Login Code";
+    if ($("authSubtitle")) {
+        $("authSubtitle").textContent = "We sent a 6-digit login code to your email. It expires in 10 minutes.";
+    }
+    $("authForm")?.classList.add("hidden");
+    $("authCodeForm")?.classList.remove("hidden");
+    if ($("authCode")) $("authCode").value = "";
+    updateResendButtonUi();
+    setTimeout(() => $("authCode")?.focus(), 40);
+}
+
+function resetAuthModalToEmailStep({ prefillEmail = "", clearStatus = true } = {}) {
+    otpEmail = "";
+    otpCooldownUntil = 0;
+    stopOtpCooldownTimer();
+    if ($("authTitle")) $("authTitle").textContent = "Sign In with Email";
+    if ($("authSubtitle")) {
+        $("authSubtitle").textContent = "Enter your email and we'll send a 6-digit login code. No password needed.";
+    }
+    $("authCodeForm")?.classList.add("hidden");
+    $("authForm")?.classList.remove("hidden");
+    $("authCodeForm")?.reset();
+    if ($("authWebsite")) $("authWebsite").value = "";
+    if ($("authEmail")) {
+        $("authEmail").value = prefillEmail ? String(prefillEmail).trim() : "";
+    }
+    if (clearStatus) setAuthStatus("");
+    updateResendButtonUi();
+}
+
+function openAuthModal(postAction = null, prefillEmail = "") {
+    pendingPostAuthAction = postAction || null;
+    if (prefillEmail) {
+        resetAuthModalToEmailStep({ prefillEmail, clearStatus: false });
+    } else if (otpEmail) {
+        showAuthStepCode(otpEmail);
+    } else {
+        resetAuthModalToEmailStep();
+    }
+    openModal($("authModal"));
+}
+
+function closeAuthModal() {
+    pendingPostAuthAction = null;
+    closeModal($("authModal"));
+}
+
+async function requestOtpCode(rawEmail, triggerBtn = null) {
+    const email = String(rawEmail || "").trim().toLowerCase();
+    if (!email || !/^[^\s@<>",;\\]+@[^\s@<>",;\\]+\.[^\s@<>",;\\]{2,}$/.test(email)) {
+        setAuthStatus("Please enter a valid email address.", true);
+        $("authEmail")?.focus();
+        return false;
+    }
+
+    const originalHtml = triggerBtn ? triggerBtn.innerHTML : "";
+    if (triggerBtn) {
+        triggerBtn.disabled = true;
+        triggerBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin mr-2"></i>Sending Code...';
+    }
+    setAuthStatus("");
+
+    try {
+        const res = await fetch("/api/auth/send-code", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                email,
+                website: $("authWebsite")?.value || ""
+            })
+        });
+        const data = await res.json().catch(() => ({}));
+
+        if (!res.ok) {
+            const msg = data?.message || "Could not send login code. Please try again.";
+            if (data?.retryAfterSeconds) {
+                startOtpCooldown(data.retryAfterSeconds);
+                if (data?.error === "COOLDOWN_ACTIVE") {
+                    showAuthStepCode(email);
+                }
+            }
+            setAuthStatus(msg, true);
+            showToast(msg, "fa-circle-exclamation");
+            return false;
+        }
+
+        showAuthStepCode(email);
+        startOtpCooldown(data?.cooldownSeconds || 60);
+        setAuthStatus("6-digit code sent! Check your inbox or spam folder.", false);
+        showToast("Login code sent to your email.", "fa-envelope");
+        return true;
+    } catch {
+        const msg = "Network error while sending code. Please check your connection.";
+        setAuthStatus(msg, true);
+        showToast(msg, "fa-circle-exclamation");
+        return false;
+    } finally {
+        if (triggerBtn) {
+            triggerBtn.disabled = false;
+            triggerBtn.innerHTML = originalHtml;
+            updateResendButtonUi();
+        }
+    }
 }
 
 function showToast(message, icon = "fa-check") {
@@ -1551,10 +1705,10 @@ function getOrderTimestampMs(timestamp) {
 
 function loadPastOrders() {
     if (!currentUser) {
-        openModal($("authModal"));
+        openAuthModal("orders");
 
         showToast(
-            "Please sign in to view past orders.",
+            "Please sign in with your email code to view past orders.",
             "fa-user"
         );
 
@@ -2112,11 +2266,23 @@ async function placeOrder() {
     if (!currentUser) {
 
         closeModal($("cartModal"));
-        openModal($("authModal"));
+        openAuthModal("checkout");
 
         showToast(
-            "Please sign in to place your order.",
-            "fa-user"
+            "Please sign in with your email code to place your order.",
+            "fa-envelope"
+        );
+
+        return;
+    }
+
+    if (!currentUser.emailVerified && !isStaffEmail(currentUser.email || "")) {
+        closeModal($("cartModal"));
+        openAuthModal("checkout", currentUser.email || "");
+
+        showToast(
+            "Please verify your email with a 6-digit code before placing your order.",
+            "fa-envelope"
         );
 
         return;
@@ -2124,7 +2290,7 @@ async function placeOrder() {
 
     const name =
         $("checkoutName").value.trim()
-        || currentUser.email.split("@")[0];
+        || (currentUser.email || "Customer").split("@")[0];
 
     const phone =
         $("checkoutPhone").value.trim();
@@ -2344,7 +2510,7 @@ onAuthStateChanged(
             );
 
             $("userNameDisplay").textContent =
-                user.email.split("@")[0];
+                (user.email || "Customer").split("@")[0];
 
         } else {
 
@@ -2735,9 +2901,7 @@ $("placeOrderBtn")?.addEventListener(
 $("loginBtn")?.addEventListener(
     "click",
     () => {
-        openModal(
-            $("authModal")
-        );
+        openAuthModal();
     }
 );
 
@@ -2745,155 +2909,114 @@ $("loginBtn")?.addEventListener(
 $("closeAuthModal")?.addEventListener(
     "click",
     () => {
-        closeModal(
-            $("authModal")
-        );
+        closeAuthModal();
     }
 );
 
-// Forgot password
-$("forgotPasswordBtn")?.addEventListener("click", async () => {
-    const email = $("authEmail")?.value.trim();
-    if (!email) {
-        $("authEmail")?.focus();
-        showToast("Enter your email first to reset password.", "fa-envelope");
-        return;
-    }
-
-    try {
-        await sendPasswordResetEmail(auth, email);
-        showToast("Password reset email sent if that account exists.", "fa-envelope");
-    } catch (error) {
-        console.error("Password reset error:", error?.code || error);
-        showToast(getFriendlyAuthError(error), "fa-circle-exclamation");
-    }
-});
-
-// Toggle login/register
-$("toggleAuthMode")?.addEventListener(
-    "click",
-    (event) => {
-
-        event.preventDefault();
-
-        isLoginMode =
-            !isLoginMode;
-
-        $("authTitle").textContent =
-            isLoginMode
-                ? "Welcome Back"
-                : "Create Account";
-
-        $("authSubmitBtn").textContent =
-            isLoginMode
-                ? "Sign In"
-                : "Register";
-
-        $("authToggleText").textContent =
-            isLoginMode
-                ? "New customer?"
-                : "Already have an account?";
-
-        $("toggleAuthMode").textContent =
-            isLoginMode
-                ? "Create an account"
-                : "Sign in instead";
-
-        $("authPassword")?.setAttribute(
-            "autocomplete",
-            isLoginMode ? "current-password" : "new-password"
-        );
-    }
-);
-
-// Auth form
+// Step 1: Send 6-digit login code
 $("authForm")?.addEventListener(
     "submit",
     async (event) => {
+        event.preventDefault();
+        const email = $("authEmail")?.value.trim() || "";
+        await requestOtpCode(email, $("authSendCodeBtn"));
+    }
+);
 
+// Enforce numeric 6-digit input / clean paste in code box
+$("authCode")?.addEventListener("input", (event) => {
+    const inputEl = event.target;
+    if (!(inputEl instanceof HTMLInputElement)) return;
+    const digitsOnly = inputEl.value.replace(/\D/g, "").slice(0, 6);
+    if (inputEl.value !== digitsOnly) {
+        inputEl.value = digitsOnly;
+    }
+});
+
+// Change email button (back to Step 1)
+$("authChangeEmailBtn")?.addEventListener("click", () => {
+    const prevEmail = otpEmail || $("authEmail")?.value || "";
+    resetAuthModalToEmailStep({ prefillEmail: prevEmail, clearStatus: true });
+    $("authEmail")?.focus();
+});
+
+// Resend 6-digit code
+$("authResendCodeBtn")?.addEventListener("click", async () => {
+    const targetEmail = otpEmail || $("authEmail")?.value.trim() || "";
+    if (!targetEmail) {
+        resetAuthModalToEmailStep();
+        return;
+    }
+    await requestOtpCode(targetEmail, $("authResendCodeBtn"));
+});
+
+// Step 2: Verify 6-digit code and sign in with Custom Token
+$("authCodeForm")?.addEventListener(
+    "submit",
+    async (event) => {
         event.preventDefault();
 
-        const email =
-            $("authEmail").value.trim();
-
-        const password =
-            $("authPassword").value;
-
-        if (!isLoginMode && password.length < 6) {
-            showToast("Password must be at least 6 characters.", "fa-circle-exclamation");
+        const email = (otpEmail || $("authEmail")?.value || "").trim().toLowerCase();
+        const code = ($("authCode")?.value || "").replace(/\D/g, "").slice(0, 6);
+        if (!email || !/^\d{6}$/.test(code)) {
+            setAuthStatus("Please enter the 6-digit login code from your email.", true);
+            $("authCode")?.focus();
             return;
         }
 
-        const submitBtn =
-            $("authSubmitBtn");
-
-        const originalText =
-            submitBtn.textContent;
-
-        submitBtn.disabled = true;
-
-        submitBtn.innerHTML = `
-            <i class="fa-solid fa-spinner fa-spin mr-2"></i>
-            ${isLoginMode
-                ? "Signing In..."
-                : "Creating..."
-            }
-        `;
+        const verifyBtn = $("authVerifyCodeBtn");
+        const originalHtml = verifyBtn ? verifyBtn.innerHTML : "";
+        if (verifyBtn) {
+            verifyBtn.disabled = true;
+            verifyBtn.innerHTML = '<i class="fa-solid fa-spinner fa-spin mr-2"></i>Verifying...';
+        }
+        setAuthStatus("");
 
         try {
+            const res = await fetch("/api/auth/verify-code", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ email, code })
+            });
+            const data = await res.json().catch(() => ({}));
 
-            if (isLoginMode) {
-
-                await signInWithEmailAndPassword(
-                    auth,
-                    email,
-                    password
-                );
-
-                showToast(
-                    "Welcome back!",
-                    "fa-hand-wave"
-                );
-
-            } else {
-
-                await createUserWithEmailAndPassword(
-                    auth,
-                    email,
-                    password
-                );
-
-                showToast(
-                    "Account created!",
-                    "fa-user-check"
-                );
+            if (!res.ok || !data?.customToken) {
+                const msg = data?.message || "Invalid or expired login code.";
+                setAuthStatus(msg, true);
+                showToast(msg, "fa-circle-exclamation");
+                if (data?.error === "TOO_MANY_ATTEMPTS" || data?.error === "INVALID_OR_EXPIRED_CODE") {
+                    if ($("authCode")) $("authCode").value = "";
+                }
+                return;
             }
 
-            closeModal(
-                $("authModal")
-            );
+            const cred = await signInWithCustomToken(auth, data.customToken);
+            if (cred?.user) {
+                await cred.user.getIdToken(true);
+            }
 
-            $("authForm").reset();
+            const nextAction = pendingPostAuthAction;
+            resetAuthModalToEmailStep();
+            closeAuthModal();
+            showToast("Signed in successfully!", "fa-user-check");
 
+            if (nextAction === "checkout") {
+                openModal($("cartModal"));
+            } else if (nextAction === "orders") {
+                loadPastOrders();
+            } else if (nextAction === "coupons") {
+                loadMyCoupons();
+            }
         } catch (error) {
-
-            console.error(
-                "Authentication error:",
-                error?.code || error
-            );
-
-            showToast(
-                getFriendlyAuthError(error),
-                "fa-circle-exclamation"
-            );
-
+            console.error("OTP verification error:", error?.code || error);
+            const msg = getFriendlyAuthError(error);
+            setAuthStatus(msg, true);
+            showToast(msg, "fa-circle-exclamation");
         } finally {
-
-            submitBtn.disabled =
-                false;
-
-            submitBtn.textContent =
-                originalText;
+            if (verifyBtn) {
+                verifyBtn.disabled = false;
+                verifyBtn.innerHTML = originalHtml;
+            }
         }
     }
 );
@@ -2906,6 +3029,7 @@ $("logoutBtn")?.addEventListener(
         try {
 
             await signOut(auth);
+            resetAuthModalToEmailStep();
 
             showToast(
                 "Signed out successfully.",
@@ -2939,7 +3063,8 @@ $("closePastOrdersModal")?.addEventListener(
 // ===== My Coupons =====
 async function loadMyCoupons() {
     if (!currentUser) {
-        openModal($("authModal"));
+        openAuthModal("coupons");
+        showToast("Please sign in with your email code to view your coupons.", "fa-envelope");
         return;
     }
     const content = $("myCouponsContent");
@@ -3351,7 +3476,9 @@ $("applyCouponBtn")?.addEventListener(
         (event) => {
             if (event.target !== modal) return;
 
-            if (modal === $("pastOrdersModal")) {
+            if (modal === $("authModal")) {
+                closeAuthModal();
+            } else if (modal === $("pastOrdersModal")) {
                 closePastOrdersModal();
             } else if (modal === $("trackOrderModal")) {
                 closeTrackOrderModal();
@@ -3374,7 +3501,7 @@ document.addEventListener(
         }
 
         if ($("authModal")?.classList.contains("is-open")) {
-            closeModal($("authModal"));
+            closeAuthModal();
         }
 
         if ($("cartModal")?.classList.contains("is-open")) {

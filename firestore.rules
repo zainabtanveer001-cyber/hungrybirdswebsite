@@ -7,6 +7,10 @@ service cloud.firestore {
             return request.auth != null;
         }
 
+        function isEmailVerified() {
+            return isSignedIn() && request.auth.token.get('email_verified', false) == true;
+        }
+
         function hasStaffProfile() {
             return isSignedIn()
                 && exists(/databases/$(database)/documents/users/$(request.auth.uid));
@@ -131,13 +135,22 @@ service cloud.firestore {
             allow write: if isAdmin();
         }
 
+        // Server-only Email OTP codes and rate-limit counters (accessed via Service Account only).
+        match /authOtps/{docId} {
+            allow read, write: if false;
+        }
+
+        match /authRateLimits/{docId} {
+            allow read, write: if false;
+        }
+
         // Customer orders contain PII and are strictly scoped to owner or staff.
         // Guest order status tracking reads the sanitized /orderTracking/{orderId} projection.
         match /onlineOrders/{orderId} {
             allow get, list: if isSignedIn() && (resource.data.customerUid == request.auth.uid || isStaff());
 
             allow create: if isStaff() || (
-                isSignedIn() &&
+                isEmailVerified() &&
                 request.resource.data.customerUid == request.auth.uid &&
                 request.resource.data.status == 'PENDING' &&
                 request.resource.data.source == 'website' &&
@@ -175,7 +188,8 @@ service cloud.firestore {
             allow get: if true;
             allow list: if false;
 
-            allow create: if isSignedIn() &&
+            allow create: if isStaff() || (
+                isEmailVerified() &&
                 request.resource.data.keys().hasOnly(['orderId', 'status', 'orderType', 'total', 'createdAt']) &&
                 request.resource.data.orderId == orderId &&
                 request.resource.data.status == 'PENDING' &&
@@ -183,7 +197,8 @@ service cloud.firestore {
                 request.resource.data.total is number &&
                 request.resource.data.total >= 0 &&
                 existsAfter(/databases/$(database)/documents/onlineOrders/$(orderId)) &&
-                getAfter(/databases/$(database)/documents/onlineOrders/$(orderId)).data.customerUid == request.auth.uid;
+                getAfter(/databases/$(database)/documents/onlineOrders/$(orderId)).data.customerUid == request.auth.uid
+            );
 
             allow update: if isStaff();
             allow delete: if isAdmin();
@@ -217,7 +232,7 @@ service cloud.firestore {
             allow read: if isSignedIn() && (request.auth.uid == userId || isAdmin() || isStaff());
 
             allow create: if isAdmin() || (
-                isSignedIn() &&
+                isEmailVerified() &&
                 request.auth.uid == userId &&
                 request.resource.data.keys().hasOnly(['email', 'orderCount', 'updatedAt']) &&
                 !request.resource.data.keys().hasAny(['role', 'isStaff', 'active', 'permissions']) &&
@@ -225,7 +240,7 @@ service cloud.firestore {
             );
 
             allow update: if isAdmin() || (
-                isSignedIn() &&
+                isEmailVerified() &&
                 request.auth.uid == userId &&
                 request.resource.data.diff(resource.data).affectedKeys().hasOnly(['email', 'orderCount', 'updatedAt']) &&
                 !request.resource.data.diff(resource.data).affectedKeys().hasAny(['role', 'isStaff', 'active', 'permissions']) &&
@@ -244,7 +259,7 @@ service cloud.firestore {
             allow create: if isAdmin();
 
             allow update: if isAdmin() || (
-                isSignedIn() &&
+                isEmailVerified() &&
                 resource.data.get('active', true) == true &&
                 (
                     (

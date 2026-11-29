@@ -39,6 +39,24 @@
       ]
     },
     {
+      "source": "/api/auth/send-code",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "no-store"
+        }
+      ]
+    },
+    {
+      "source": "/api/auth/verify-code",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "no-store"
+        }
+      ]
+    },
+    {
       "source": "/ai-assistant.js",
       "headers": [
         {
