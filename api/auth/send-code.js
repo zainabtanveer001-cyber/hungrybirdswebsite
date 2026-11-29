@@ -114,9 +114,11 @@ function createSendCodeHandler({
 
     let accessToken;
     let recentIpHits = [];
+    let stage = 'oauth';
     try {
       accessToken = await getGoogleAccessToken(serviceAccount, { fetchImpl, now });
 
+      stage = 'ip_rate_limit';
       const ipDoc = await firestoreGetDoc({
         projectId: serviceAccount.projectId,
         collection: 'authRateLimits',
@@ -143,15 +145,18 @@ function createSendCodeHandler({
           retryAfterSeconds,
         });
       }
-    } catch {
+    } catch (err) {
+      console.error('OTP send-code error:', stage, err?.code || '', String(err?.message || '').slice(0, 160));
       return sendJson(res, 502, {
         error: 'AUTH_STORAGE_ERROR',
+        stage,
         message: 'Login service temporarily unavailable. Please try again shortly.',
       });
     }
 
     let previousLastSentAtMs = 0;
     let recentEmailSends = [];
+    stage = 'otp_read';
     try {
       const otpDoc = await firestoreGetDoc({
         projectId: serviceAccount.projectId,
@@ -201,6 +206,7 @@ function createSendCodeHandler({
         });
       }
 
+      stage = 'auth_lookup';
       const existingUser = await lookupFirebaseUserByEmail({
         projectId: serviceAccount.projectId,
         email,
@@ -209,6 +215,7 @@ function createSendCodeHandler({
       });
 
       if (existingUser) {
+        stage = 'staff_check';
         const blockedStaff = await isFirebaseUserStaffOrAdmin({
           projectId: serviceAccount.projectId,
           userRecord: existingUser,
@@ -222,9 +229,11 @@ function createSendCodeHandler({
           });
         }
       }
-    } catch {
+    } catch (err) {
+      console.error('OTP send-code error:', stage, err?.code || '', String(err?.message || '').slice(0, 160));
       return sendJson(res, 502, {
         error: 'AUTH_STORAGE_ERROR',
+        stage,
         message: 'Login service temporarily unavailable. Please try again shortly.',
       });
     }
@@ -245,6 +254,7 @@ function createSendCodeHandler({
       sendTimestamps: [...recentEmailSends, now],
     };
 
+    stage = 'otp_write';
     try {
       const [otpSave, ipSave] = await Promise.all([
         firestorePatchDoc({
@@ -269,25 +279,31 @@ function createSendCodeHandler({
       ]);
 
       if (!otpSave.ok || !ipSave.ok) {
+        console.error('OTP send-code write failed:', otpSave.status, ipSave.status);
         return sendJson(res, 502, {
           error: 'AUTH_STORAGE_ERROR',
+          stage,
           message: 'Could not prepare login code. Please try again shortly.',
         });
       }
-    } catch {
+    } catch (err) {
+      console.error('OTP send-code error:', stage, err?.code || '', String(err?.message || '').slice(0, 160));
       return sendJson(res, 502, {
         error: 'AUTH_STORAGE_ERROR',
+        stage,
         message: 'Could not prepare login code. Please try again shortly.',
       });
     }
 
+    stage = 'smtp';
     try {
       if (sendMailImpl) {
         await sendMailImpl({ to: email, code, env });
       } else {
         await sendOtpEmail({ smtpConfig, to: email, code });
       }
-    } catch {
+    } catch (err) {
+      console.error('OTP send-code error:', stage, err?.code || '', String(err?.message || '').slice(0, 160));
       // Roll back the email cooldown & OTP hash on SMTP failure so the user can retry.
       try {
         await firestorePatchDoc({
@@ -313,6 +329,7 @@ function createSendCodeHandler({
       }
       return sendJson(res, 502, {
         error: 'EMAIL_DELIVERY_FAILED',
+        stage,
         message: 'Could not send login code right now. Please try again shortly.',
       });
     }

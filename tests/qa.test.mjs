@@ -1330,6 +1330,8 @@ test('US-AUTH-1..3 | TC-055: /api/auth/send-code and /api/auth/verify-code enfor
   const {
     buildOtpEmailContent,
     getSmtpConfig,
+    parseServiceAccount,
+    createFirebaseCustomToken,
     toFirestoreFields,
     fromFirestoreDoc,
     clearAccessTokenCache,
@@ -1340,6 +1342,14 @@ test('US-AUTH-1..3 | TC-055: /api/auth/send-code and /api/auth/verify-code enfor
   const { privateKey, publicKey } = crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
   const privatePem = privateKey.export({ type: 'pkcs8', format: 'pem' });
   const publicPem = publicKey.export({ type: 'spki', format: 'pem' });
+
+  // Verify flattened space-separated PEM private keys (from UI paste) reconstruct validly
+  const flattenedPemSa = parseServiceAccount({
+    FIREBASE_CLIENT_EMAIL: 'flattened@hungry-birds-3e16f.iam.gserviceaccount.com',
+    FIREBASE_PRIVATE_KEY: privatePem.replace(/\r?\n/g, ' '),
+  });
+  assert.ok(flattenedPemSa, 'Flattened PEM private key must parse');
+  assert.doesNotThrow(() => createFirebaseCustomToken('uid_pem_check', flattenedPemSa));
 
   const serviceAccountObj = {
     project_id: 'hungry-birds-3e16f',
@@ -1405,6 +1415,8 @@ test('US-AUTH-1..3 | TC-055: /api/auth/send-code and /api/auth/verify-code enfor
       const form = new URLSearchParams(String(init.body || ''));
       const assertion = form.get('assertion') || '';
       const [hdrB64, bodyB64, sigB64] = assertion.split('.');
+      const assertionPayload = JSON.parse(Buffer.from(bodyB64, 'base64url').toString('utf8'));
+      assert.equal(assertionPayload.scope, 'https://www.googleapis.com/auth/cloud-platform');
       const verifier = crypto.createVerify('RSA-SHA256');
       verifier.update(`${hdrB64}.${bodyB64}`);
       verifier.end();
@@ -1695,6 +1707,7 @@ test('US-AUTH-1..3 | TC-055: /api/auth/send-code and /api/auth/verify-code enfor
   );
   assert.equal(smtpFailRes.statusCode, 502);
   assert.equal(smtpFailRes.body?.error, 'EMAIL_DELIVERY_FAILED');
+  assert.equal(smtpFailRes.body?.stage, 'smtp');
 
   const retryImmediateRes = createMockRes();
   await sendHandler(

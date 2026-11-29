@@ -93,9 +93,11 @@ function createVerifyCodeHandler({
     const ipDocId = `verify_ip_${ipHash}`;
 
     let accessToken;
+    let stage = 'oauth';
     try {
       accessToken = await getGoogleAccessToken(serviceAccount, { fetchImpl, now });
 
+      stage = 'ip_rate_limit';
       const ipDoc = await firestoreGetDoc({
         projectId: serviceAccount.projectId,
         collection: 'authRateLimits',
@@ -136,14 +138,17 @@ function createVerifyCodeHandler({
         accessToken,
         fetchImpl,
       });
-    } catch {
+    } catch (err) {
+      console.error('OTP verify-code error:', stage, err?.code || '', String(err?.message || '').slice(0, 160));
       return sendJson(res, 502, {
         error: 'AUTH_STORAGE_ERROR',
+        stage,
         message: 'Login service temporarily unavailable. Please try again shortly.',
       });
     }
 
     let otpDoc;
+    stage = 'otp_read';
     try {
       otpDoc = await firestoreGetDoc({
         projectId: serviceAccount.projectId,
@@ -152,9 +157,11 @@ function createVerifyCodeHandler({
         accessToken,
         fetchImpl,
       });
-    } catch {
+    } catch (err) {
+      console.error('OTP verify-code error:', stage, err?.code || '', String(err?.message || '').slice(0, 160));
       return sendJson(res, 502, {
         error: 'AUTH_STORAGE_ERROR',
+        stage,
         message: 'Login service temporarily unavailable. Please try again shortly.',
       });
     }
@@ -219,6 +226,7 @@ function createVerifyCodeHandler({
       });
     }
 
+    stage = 'auth_lookup';
     try {
       const existingUser = await lookupFirebaseUserByEmail({
         projectId: serviceAccount.projectId,
@@ -228,6 +236,7 @@ function createVerifyCodeHandler({
       });
 
       if (existingUser) {
+        stage = 'staff_check';
         const blockedStaff = await isFirebaseUserStaffOrAdmin({
           projectId: serviceAccount.projectId,
           userRecord: existingUser,
@@ -255,6 +264,7 @@ function createVerifyCodeHandler({
         }
       }
 
+      stage = 'otp_consume';
       const consumeRes = await firestorePatchDoc({
         projectId: serviceAccount.projectId,
         collection: 'authOtps',
@@ -278,6 +288,7 @@ function createVerifyCodeHandler({
         });
       }
 
+      stage = 'auth_provision';
       let uid;
       if (existingUser && existingUser.localId) {
         uid = existingUser.localId;
@@ -299,15 +310,18 @@ function createVerifyCodeHandler({
         uid = created.localId;
       }
 
+      stage = 'token_sign';
       const customToken = createFirebaseCustomToken(uid, serviceAccount, Math.floor(now / 1000));
       return sendJson(res, 200, {
         ok: true,
         customToken,
         email,
       });
-    } catch {
+    } catch (err) {
+      console.error('OTP verify-code error:', stage, err?.code || '', String(err?.message || '').slice(0, 160));
       return sendJson(res, 502, {
         error: 'AUTH_PROVISION_ERROR',
+        stage,
         message: 'Could not complete sign in right now. Please try again shortly.',
       });
     }

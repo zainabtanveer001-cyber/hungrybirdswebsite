@@ -150,9 +150,23 @@ function safeEqualHex(a, b) {
 }
 
 function normalizePrivateKey(rawKey) {
-  return String(rawKey || '')
+  let normalized = String(rawKey || '')
     .trim()
-    .replace(/\\n/g, '\n');
+    .replace(/^["']|["']$/g, '')
+    .replace(/\\r\\n/g, '\n')
+    .replace(/\\n/g, '\n')
+    .replace(/\r\n?/g, '\n');
+
+  const pemMatch = normalized.match(
+    /(-----BEGIN [A-Z0-9 ]+-----)([\s\S]*?)(-----END [A-Z0-9 ]+-----)/
+  );
+  if (pemMatch) {
+    const cleanBody = pemMatch[2].replace(/\s+/g, '');
+    const wrappedBody = (cleanBody.match(/.{1,64}/g) || []).join('\n');
+    normalized = `${pemMatch[1]}\n${wrappedBody}\n${pemMatch[3]}\n`;
+  }
+
+  return normalized;
 }
 
 function parseServiceAccount(env = process.env) {
@@ -228,6 +242,27 @@ function createFirebaseCustomToken(uid, serviceAccount, nowSec = Math.floor(Date
   return signJwtRs256(payload, serviceAccount.privateKey);
 }
 
+async function extractHttpErrorSummary(response) {
+  try {
+    const rawText = await response.text();
+    if (!rawText) return String(response.status);
+    try {
+      const parsed = JSON.parse(rawText);
+      const msg =
+        parsed?.error?.status ||
+        parsed?.error?.message ||
+        parsed?.error_description ||
+        parsed?.error;
+      if (msg) return `${response.status} (${String(msg).slice(0, 120)})`;
+    } catch {
+      // Plain text error body
+    }
+    return `${response.status} (${rawText.slice(0, 120)})`;
+  } catch {
+    return String(response.status);
+  }
+}
+
 async function getGoogleAccessToken(
   serviceAccount,
   { fetchImpl = globalThis.fetch, now = Date.now() } = {}
@@ -245,10 +280,7 @@ async function getGoogleAccessToken(
   const assertion = signJwtRs256(
     {
       iss: serviceAccount.clientEmail,
-      scope: [
-        'https://www.googleapis.com/auth/datastore',
-        'https://www.googleapis.com/auth/identitytoolkit',
-      ].join(' '),
+      scope: 'https://www.googleapis.com/auth/cloud-platform',
       aud: 'https://oauth2.googleapis.com/token',
       iat: nowSec,
       exp: nowSec + 3600,
@@ -262,7 +294,7 @@ async function getGoogleAccessToken(
   }).toString();
 
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 5000);
+  const timer = setTimeout(() => controller.abort(), 8000);
   try {
     const response = await fetchImpl('https://oauth2.googleapis.com/token', {
       method: 'POST',
@@ -271,7 +303,8 @@ async function getGoogleAccessToken(
       signal: controller.signal,
     });
     if (!response.ok) {
-      throw new Error(`OAuth token exchange failed (${response.status}).`);
+      const summary = await extractHttpErrorSummary(response);
+      throw new Error(`OAuth token exchange failed: ${summary}.`);
     }
     const data = await response.json();
     if (!data?.access_token) {
@@ -347,7 +380,7 @@ function buildFirestoreDocUrl(projectId, collection, docId, expectedUpdateTime =
 
 async function firestoreGetDoc({ projectId, collection, docId, accessToken, fetchImpl = globalThis.fetch }) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 5000);
+  const timer = setTimeout(() => controller.abort(), 8000);
   try {
     const url = buildFirestoreDocUrl(projectId, collection, docId);
     const response = await fetchImpl(url, {
@@ -359,7 +392,8 @@ async function firestoreGetDoc({ projectId, collection, docId, accessToken, fetc
       return { exists: false, data: null, updateTime: null };
     }
     if (!response.ok) {
-      throw new Error(`Firestore GET ${collection}/${docId} failed (${response.status}).`);
+      const summary = await extractHttpErrorSummary(response);
+      throw new Error(`Firestore GET ${collection}/${docId} failed: ${summary}.`);
     }
     const json = await response.json();
     const parsed = fromFirestoreDoc(json);
@@ -379,7 +413,7 @@ async function firestorePatchDoc({
   expectedUpdateTime = null,
 }) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 5000);
+  const timer = setTimeout(() => controller.abort(), 8000);
   try {
     const url = buildFirestoreDocUrl(projectId, collection, docId, expectedUpdateTime);
     const response = await fetchImpl(url, {
@@ -404,7 +438,7 @@ async function firestorePatchDoc({
       if (response.status === 400 && /FAILED_PRECONDITION|updateTime/i.test(bodyText)) {
         return { ok: false, conflict: true, status: 400 };
       }
-      return { ok: false, conflict: false, status: response.status, error: bodyText };
+      return { ok: false, conflict: false, status: response.status, error: bodyText.slice(0, 160) };
     }
     const json = await response.json();
     return { ok: true, conflict: false, updateTime: json?.updateTime || null };
@@ -420,7 +454,7 @@ async function lookupFirebaseUserByEmail({
   fetchImpl = globalThis.fetch,
 }) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 5000);
+  const timer = setTimeout(() => controller.abort(), 8000);
   try {
     const url = `https://identitytoolkit.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/accounts:lookup`;
     const response = await fetchImpl(url, {
@@ -433,7 +467,8 @@ async function lookupFirebaseUserByEmail({
       signal: controller.signal,
     });
     if (!response.ok) {
-      throw new Error(`Identity Toolkit lookup failed (${response.status}).`);
+      const summary = await extractHttpErrorSummary(response);
+      throw new Error(`Identity Toolkit lookup failed: ${summary}.`);
     }
     const data = await response.json();
     const user = Array.isArray(data?.users) ? data.users[0] : null;
@@ -450,7 +485,7 @@ async function createFirebaseVerifiedUser({
   fetchImpl = globalThis.fetch,
 }) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 5000);
+  const timer = setTimeout(() => controller.abort(), 8000);
   try {
     const url = `https://identitytoolkit.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/accounts`;
     const response = await fetchImpl(url, {
@@ -463,7 +498,8 @@ async function createFirebaseVerifiedUser({
       signal: controller.signal,
     });
     if (!response.ok) {
-      throw new Error(`Identity Toolkit user create failed (${response.status}).`);
+      const summary = await extractHttpErrorSummary(response);
+      throw new Error(`Identity Toolkit user create failed: ${summary}.`);
     }
     const data = await response.json();
     if (!data?.localId) {
@@ -482,7 +518,7 @@ async function markFirebaseUserVerified({
   fetchImpl = globalThis.fetch,
 }) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 5000);
+  const timer = setTimeout(() => controller.abort(), 8000);
   try {
     const url = `https://identitytoolkit.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/accounts:update`;
     const response = await fetchImpl(url, {
@@ -495,7 +531,8 @@ async function markFirebaseUserVerified({
       signal: controller.signal,
     });
     if (!response.ok) {
-      throw new Error(`Identity Toolkit user update failed (${response.status}).`);
+      const summary = await extractHttpErrorSummary(response);
+      throw new Error(`Identity Toolkit user update failed: ${summary}.`);
     }
     return response.json();
   } finally {
