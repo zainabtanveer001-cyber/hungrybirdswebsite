@@ -569,9 +569,9 @@ test('US-7 | TC-040: firestore.rules preserves all 16 POS collections, uppercase
   assert.equal(rulesText.includes("orderId == 'setting_ownerPinHash' ? isAdmin() : isStaff()"), true);
 });
 
-test('US-8 | TC-041: sw-register.js heals legacy pre-v15 caches before module boot, sw.js v15 skips cross-origin & /api/ requests, and vercel.json omits conflicting outputDirectory', () => {
+test('US-8 | TC-041: sw-register.js heals legacy pre-v16 caches before module boot, sw.js v16 skips cross-origin & /api/ requests, and vercel.json omits conflicting outputDirectory', () => {
   const swRegisterJs = readRepoFile('sw-register.js');
-  assert.equal(swRegisterJs.includes('hungrybirds-cache-v15'), true);
+  assert.equal(swRegisterJs.includes('hungrybirds-cache-v16'), true);
   assert.equal(swRegisterJs.includes('caches.delete'), true);
   assert.equal(swRegisterJs.includes('reg.unregister()'), true);
   assert.equal(swRegisterJs.includes('updateViaCache: "none"'), true);
@@ -580,7 +580,7 @@ test('US-8 | TC-041: sw-register.js heals legacy pre-v15 caches before module bo
   const appModIdx = indexHtml.indexOf('src="appwebsite.js"');
   assert.equal(swRegIdx !== -1 && swRegIdx < appModIdx, true, 'sw-register.js must load before appwebsite.js in index.html');
 
-  assert.equal(swJs.includes("CACHE_NAME = 'hungrybirds-cache-v15'"), true);
+  assert.equal(swJs.includes("CACHE_NAME = 'hungrybirds-cache-v16'"), true);
   assert.equal(swJs.includes('url.origin !== self.location.origin'), true);
   assert.equal(swJs.includes("url.pathname.startsWith('/api/')"), true);
   assert.equal(swJs.includes("cache: 'no-cache'"), true);
@@ -600,12 +600,15 @@ test('US-8 | TC-041: sw-register.js heals legacy pre-v15 caches before module bo
   }
 });
 
-test('US-1 / US-8 | TC-042: Firestore uses auto-detected long-polling + IndexedDB cache and falls back to HTTPS REST on cold-cache WatchStream timeouts', () => {
+test('US-1 / US-8 | TC-042: Storefront fetches live menu, banners, and AI config server-first via HTTPS REST (no-store) before offline cache fallback', () => {
   assert.equal(appJs.includes('experimentalAutoDetectLongPolling: true'), true);
   assert.equal(appJs.includes('persistentLocalCache'), true);
   assert.equal(adminJs.includes('experimentalAutoDetectLongPolling: true'), true);
-  assert.equal(appJs.includes('menuSnapshot.empty && Boolean(menuSnapshot.metadata && menuSnapshot.metadata.fromCache)'), true);
+  assert.equal(appJs.includes('cache: "no-store"'), true);
   assert.equal(appJs.includes('fetchCollectionViaRest("menu"'), true);
+  assert.equal(appJs.includes('getDocsFromServer'), true);
+  assert.equal(appJs.includes('getDocsFromCache'), true);
+  assert.equal(appJs.includes('fetchDocViaRest("aiConfig", "knowledge")'), true);
 
   const { parseFirestoreRestDoc } = loadAppLogic();
   const parsed = parseFirestoreRestDoc({

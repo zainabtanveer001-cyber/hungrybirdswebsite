@@ -13,6 +13,8 @@ import {
     collection,
     addDoc,
     getDocs,
+    getDocsFromServer,
+    getDocsFromCache,
     doc,
     getDoc,
     setDoc,
@@ -555,6 +557,7 @@ async function fetchCollectionViaRest(collectionName, pageSize = 300) {
         try {
             response = await fetch(`${baseUrl}?${params.toString()}`, {
                 method: "GET",
+                cache: "no-store",
                 signal: controller.signal
             });
         } finally {
@@ -580,20 +583,58 @@ async function fetchCollectionViaRest(collectionName, pageSize = 300) {
     return docs;
 }
 
+async function fetchDocViaRest(collectionName, docId) {
+    const docUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(firebaseConfig.projectId)}/databases/(default)/documents/${encodeURIComponent(collectionName)}/${encodeURIComponent(docId)}?key=${encodeURIComponent(firebaseConfig.apiKey)}`;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10000);
+    let response;
+    try {
+        response = await fetch(docUrl, {
+            method: "GET",
+            cache: "no-store",
+            signal: controller.signal
+        });
+    } finally {
+        clearTimeout(timer);
+    }
+
+    if (response.status === 404) return null;
+    if (!response.ok) {
+        const err = new Error(`Firestore REST ${collectionName}/${docId} failed (${response.status})`);
+        err.code = (response.status === 401 || response.status === 403)
+            ? "permission-denied"
+            : "unavailable";
+        throw err;
+    }
+
+    const payload = await response.json();
+    const parsed = parseFirestoreRestDoc(payload);
+    return parsed ? parsed.data : null;
+}
+
 async function loadMenuFromFirestore() {
     let categoryRecords = null;
     let menuRecords = null;
+    let liveFetchError = null;
 
     try {
-        const [categorySnapshot, menuSnapshot] = await Promise.all([
-            getDocs(collection(db, "categories")),
-            getDocs(collection(db, "menu"))
+        const [restCategories, restMenu] = await Promise.all([
+            fetchCollectionViaRest("categories", 100),
+            fetchCollectionViaRest("menu", 300)
         ]);
-
-        const isColdCacheTimeout =
-            menuSnapshot.empty && Boolean(menuSnapshot.metadata && menuSnapshot.metadata.fromCache);
-
-        if (!isColdCacheTimeout) {
+        categoryRecords = restCategories;
+        menuRecords = restMenu;
+    } catch (restError) {
+        if (restError && restError.code === "permission-denied") {
+            throw restError;
+        }
+        liveFetchError = restError;
+        console.warn("Firestore REST menu fetch failed, trying direct SDK server fetch:", restError);
+        try {
+            const [categorySnapshot, menuSnapshot] = await Promise.all([
+                getDocsFromServer(collection(db, "categories")),
+                getDocsFromServer(collection(db, "menu"))
+            ]);
             categoryRecords = categorySnapshot.docs.map(docSnap => ({
                 id: docSnap.id,
                 data: docSnap.data()
@@ -602,21 +643,38 @@ async function loadMenuFromFirestore() {
                 id: docSnap.id,
                 data: docSnap.data()
             }));
+        } catch (sdkServerError) {
+            if (sdkServerError && sdkServerError.code === "permission-denied") {
+                throw sdkServerError;
+            }
+            liveFetchError = sdkServerError;
         }
-    } catch (sdkError) {
-        if (sdkError && sdkError.code === "permission-denied") {
-            throw sdkError;
-        }
-        console.warn("Firestore SDK menu fetch degraded, trying HTTPS REST fallback:", sdkError);
     }
 
     if (!menuRecords) {
-        const [restCategories, restMenu] = await Promise.all([
-            fetchCollectionViaRest("categories", 100),
-            fetchCollectionViaRest("menu", 300)
-        ]);
-        categoryRecords = restCategories;
-        menuRecords = restMenu;
+        try {
+            const [cachedCategories, cachedMenu] = await Promise.all([
+                getDocsFromCache(collection(db, "categories")),
+                getDocsFromCache(collection(db, "menu"))
+            ]);
+            if (!cachedMenu.empty) {
+                categoryRecords = cachedCategories.docs.map(docSnap => ({
+                    id: docSnap.id,
+                    data: docSnap.data()
+                }));
+                menuRecords = cachedMenu.docs.map(docSnap => ({
+                    id: docSnap.id,
+                    data: docSnap.data()
+                }));
+                showToast("Offline mode: showing saved menu. Reconnect for latest prices.", "fa-wifi");
+            }
+        } catch {
+            // Ignore cache read error and throw the original live error below
+        }
+    }
+
+    if (!menuRecords) {
+        throw liveFetchError || new Error("Unable to load menu from Firestore.");
     }
 
     const dbCategories = categoryRecords
@@ -3202,27 +3260,40 @@ let bannerInterval = null;
 
 async function loadBanners() {
     try {
-        const snapshot = await getDocs(
-            query(
-                collection(db, "banners"),
-                where("active", "==", true)
-            )
-        );
-
-        let rawBanners;
-        if (snapshot.empty && snapshot.metadata && snapshot.metadata.fromCache) {
+        let rawBanners = null;
+        try {
             const restBanners = await fetchCollectionViaRest("banners", 50);
             rawBanners = restBanners
                 .filter(record => record.data.active === true)
                 .map(record => ({ id: record.id, ...record.data }));
-        } else {
-            rawBanners = snapshot.docs.map(docSnap => ({
-                id: docSnap.id,
-                ...docSnap.data()
-            }));
+        } catch (restError) {
+            console.warn("Firestore REST banner fetch failed, trying SDK server fetch:", restError);
+            try {
+                const snapshot = await getDocsFromServer(
+                    query(
+                        collection(db, "banners"),
+                        where("active", "==", true)
+                    )
+                );
+                rawBanners = snapshot.docs.map(docSnap => ({
+                    id: docSnap.id,
+                    ...docSnap.data()
+                }));
+            } catch {
+                const cachedSnapshot = await getDocsFromCache(
+                    query(
+                        collection(db, "banners"),
+                        where("active", "==", true)
+                    )
+                );
+                rawBanners = cachedSnapshot.docs.map(docSnap => ({
+                    id: docSnap.id,
+                    ...docSnap.data()
+                }));
+            }
         }
 
-        bannerData = rawBanners
+        bannerData = (rawBanners || [])
             .sort((a, b) => (Number(a.order) || 0) - (Number(b.order) || 0));
 
         renderBannerCarousel();
@@ -3780,12 +3851,16 @@ function getProgressPercentage(currentStatus, orderType) {
 
 async function loadAiKnowledge() {
     try {
-        const snap = await getDoc(doc(db, "aiConfig", "knowledge"));
-        if (snap.exists()) {
-            aiKnowledge = snap.data() || null;
-        }
+        aiKnowledge = await fetchDocViaRest("aiConfig", "knowledge");
     } catch {
-        // Ignore permission-denied or offline errors; built-in assistant defaults remain active
+        try {
+            const snap = await getDoc(doc(db, "aiConfig", "knowledge"));
+            if (snap.exists()) {
+                aiKnowledge = snap.data() || null;
+            }
+        } catch {
+            // Ignore permission-denied or offline errors; built-in assistant defaults remain active
+        }
     }
 }
 
