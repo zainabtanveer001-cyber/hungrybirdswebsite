@@ -495,6 +495,124 @@ function getCategoryId(data) {
     return String(category);
 }
 
+function getCategoryChannel(data) {
+    const raw = data && typeof data.channel === "string" ? data.channel.trim() : "";
+    if (raw === "POS_ONLY" || raw === "WEBSITE_ONLY") return raw;
+    if (data && data.showOnWebsite === false) return "POS_ONLY";
+    return "BOTH";
+}
+
+function getWebsiteCategoryId(data) {
+    const override = firstDefined(
+        data,
+        ["websiteCategoryId", "websiteCategory"],
+        ""
+    );
+    if (typeof override === "object" && override !== null) {
+        const refId = String(override.id || override.value || "").trim();
+        if (refId) return refId;
+    } else if (typeof override === "string" && override.trim()) {
+        return override.trim();
+    }
+    return getCategoryId(data);
+}
+
+function buildWebsiteCatalog(categoryRecords = [], menuRecords = []) {
+    const rawCategoryMap = new Map();
+    for (const record of categoryRecords) {
+        const name = firstDefined(record?.data || {}, ["name", "title", "label"]);
+        if (!name) continue;
+        rawCategoryMap.set(record.id, {
+            id: record.id,
+            name,
+            channel: getCategoryChannel(record.data || {})
+        });
+    }
+
+    const visibleItems = menuRecords
+        .map(record => {
+            const data = record?.data || {};
+            const itemName = firstDefined(
+                data,
+                ["name", "displayName", "title", "itemName"]
+            );
+            const price = Number(firstDefined(
+                data,
+                ["price", "sellingPrice", "salePrice", "customerPrice"],
+                NaN
+            ));
+            const recipeId = firstDefined(
+                data,
+                ["recipeId", "recipeID", "recipeRef"],
+                null
+            );
+
+            return {
+                id: record.id,
+                menuItemId: record.id,
+                recipeId: typeof recipeId === "object" && recipeId !== null
+                    ? recipeId.id || null
+                    : recipeId,
+                name: itemName,
+                description: firstDefined(
+                    data,
+                    ["description", "desc", "details", "subtitle"],
+                    ""
+                ),
+                price,
+                posCategoryId: getCategoryId(data),
+                categoryId: getWebsiteCategoryId(data),
+                img: firstDefined(
+                    data,
+                    ["imageUrl", "img", "image", "photoURL"],
+                    ""
+                ),
+                _rawData: data
+            };
+        })
+        .filter(item => item.name && Number.isFinite(item.price))
+        .filter(item => !hasExplicitFalse(
+            item._rawData,
+            ["active", "isActive", "available", "isAvailable", "published", "isPublished", "showOnWebsite"]
+        ))
+        .filter(item => {
+            const targetCat = rawCategoryMap.get(item.categoryId);
+            return !targetCat || targetCat.channel !== "POS_ONLY";
+        })
+        .map(({ _rawData, ...cleanItem }) => cleanItem);
+
+    const countsByCat = new Map();
+    for (const item of visibleItems) {
+        const cid = item.categoryId || "uncategorized";
+        countsByCat.set(cid, (countsByCat.get(cid) || 0) + 1);
+    }
+
+    const visibleCategoryMap = new Map();
+    for (const category of rawCategoryMap.values()) {
+        if (category.channel !== "POS_ONLY" && (countsByCat.get(category.id) || 0) > 0) {
+            visibleCategoryMap.set(category.id, { id: category.id, name: category.name });
+        }
+    }
+
+    for (const item of visibleItems) {
+        if (!visibleCategoryMap.has(item.categoryId) && item.categoryId !== "uncategorized") {
+            const existingMeta = rawCategoryMap.get(item.categoryId);
+            visibleCategoryMap.set(item.categoryId, {
+                id: item.categoryId,
+                name: existingMeta ? existingMeta.name : item.categoryId
+            });
+        }
+    }
+
+    return {
+        categories: [
+            { id: "ALL", name: "All" },
+            ...visibleCategoryMap.values()
+        ],
+        menuItems: visibleItems
+    };
+}
+
 function fromFirestoreRestValue(val) {
     if (!val || typeof val !== "object") return undefined;
     if ("nullValue" in val) return null;
@@ -677,83 +795,16 @@ async function loadMenuFromFirestore() {
         throw liveFetchError || new Error("Unable to load menu from Firestore.");
     }
 
-    const dbCategories = categoryRecords
-        .map(record => ({
-            id: record.id,
-            name: firstDefined(record.data, ["name", "title", "label"])
-        }))
-        .filter(category => category.name);
-
-    const rawDocsById = new Map(
-        menuRecords.map(record => [record.id, record.data])
+    const { categories: nextCategories, menuItems: dbMenuItems } = buildWebsiteCatalog(
+        categoryRecords,
+        menuRecords
     );
-
-    const dbMenuItems = menuRecords
-        .map(record => {
-            const data = record.data;
-            const itemName = firstDefined(
-                data,
-                ["name", "displayName", "title", "itemName"]
-            );
-            const price = Number(firstDefined(
-                data,
-                ["price", "sellingPrice", "salePrice", "customerPrice"],
-                NaN
-            ));
-            const recipeId = firstDefined(
-                data,
-                ["recipeId", "recipeID", "recipeRef"],
-                null
-            );
-
-            return {
-                id: record.id,
-                menuItemId: record.id,
-                recipeId: typeof recipeId === "object" && recipeId !== null
-                    ? recipeId.id || null
-                    : recipeId,
-                name: itemName,
-                description: firstDefined(
-                    data,
-                    ["description", "desc", "details", "subtitle"],
-                    ""
-                ),
-                price,
-                categoryId: getCategoryId(data),
-                img: firstDefined(
-                    data,
-                    ["imageUrl", "img", "image", "photoURL"],
-                    ""
-                )
-            };
-        })
-        .filter(item => item.name && Number.isFinite(item.price))
-        .filter(item => !hasExplicitFalse(
-            rawDocsById.get(item.id),
-            ["active", "isActive", "available", "isAvailable", "published", "isPublished"]
-        ));
 
     if (!dbMenuItems.length) {
         throw new Error("The POS menu collection is empty or has no valid published items.");
     }
 
-    const categoryMap = new Map(
-        dbCategories.map(category => [category.id, category])
-    );
-
-    dbMenuItems.forEach(item => {
-        if (!categoryMap.has(item.categoryId) && item.categoryId !== "uncategorized") {
-            categoryMap.set(item.categoryId, {
-                id: item.categoryId,
-                name: item.categoryId
-            });
-        }
-    });
-
-    categories = [
-        { id: "ALL", name: "All" },
-        ...categoryMap.values()
-    ];
+    categories = nextCategories;
     menuItems = dbMenuItems;
 
     // Reconcile persisted cart pricing/names with live menu catalog

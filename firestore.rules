@@ -80,6 +80,7 @@ service cloud.firestore {
                 items[0].qty >= 1 &&
                 items[0].qty <= 99 &&
                 exists(/databases/$(database)/documents/menu/$(items[0].id)) &&
+                get(/databases/$(database)/documents/menu/$(items[0].id)).data.get('showOnWebsite', true) != false &&
                 items[0].price == menuItemPrice(get(/databases/$(database)/documents/menu/$(items[0].id)).data) &&
                 (items.size() > 1 || request.resource.data.subtotal == items[0].price * items[0].qty);
         }

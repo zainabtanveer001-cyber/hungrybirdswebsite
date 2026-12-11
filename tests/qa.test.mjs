@@ -1850,3 +1850,84 @@ test('US-AUTH-1 / US-7 | TC-056: Firestore rules enforce email_verified on custo
   const runbook = readRepoFile('docs/ops/RUNBOOK.md');
   assert.equal(runbook.includes('Configure Email OTP Login'), true);
 });
+
+test('US-MENU-1..3 | TC-057: Website filters showOnWebsite=false and POS_ONLY items, honors websiteCategoryId remapping, hides empty categories, and excludes hidden items from AI fallback', async () => {
+  const catalogFns = [
+    'firstDefined',
+    'hasExplicitFalse',
+    'getCategoryId',
+    'getCategoryChannel',
+    'getWebsiteCategoryId',
+    'buildWebsiteCatalog',
+  ]
+    .map((n) => extractFunctionSource(appJs, n))
+    .join('\n\n');
+  const ctx = { Map, Number, String, Array, Object, Boolean };
+  vm.createContext(ctx);
+  vm.runInContext(catalogFns, ctx);
+
+  const categoryRecords = [
+    { id: 'cat_burgers', data: { name: 'Burgers', channel: 'BOTH' } },
+    { id: 'cat_staff', data: { name: 'Counter Extras', channel: 'POS_ONLY' } },
+    { id: 'cat_web_specials', data: { name: 'Online Specials', channel: 'WEBSITE_ONLY' } },
+    { id: 'cat_empty_pos', data: { name: 'Kitchen Only', channel: 'BOTH' } },
+  ];
+
+  const menuRecords = [
+    {
+      id: 'dish_public',
+      data: { name: 'Zinger Burger', price: 650, categoryId: 'cat_burgers', showOnWebsite: true },
+    },
+    {
+      id: 'dish_hidden',
+      data: { name: 'Secret Staff Chai', price: 80, categoryId: 'cat_burgers', showOnWebsite: false },
+    },
+    {
+      id: 'dish_pos_cat_only',
+      data: { name: 'Dine-In Foil Pack', price: 50, categoryId: 'cat_staff' },
+    },
+    {
+      id: 'dish_remapped_to_web',
+      data: {
+        name: 'Signature Platter',
+        price: 1850,
+        categoryId: 'cat_staff',
+        websiteCategoryId: 'cat_web_specials',
+        showOnWebsite: true,
+      },
+    },
+    {
+      id: 'dish_hidden_in_empty_cat',
+      data: { name: 'Counter Broth', price: 100, categoryId: 'cat_empty_pos', showOnWebsite: false },
+    },
+  ];
+
+  const result = JSON.parse(JSON.stringify(ctx.buildWebsiteCatalog(categoryRecords, menuRecords)));
+  assert.deepEqual(
+    result.menuItems.map((m) => m.id),
+    ['dish_public', 'dish_remapped_to_web']
+  );
+
+  // Signature Platter was remapped from POS_ONLY cat_staff into WEBSITE_ONLY cat_web_specials
+  const remapped = result.menuItems.find((m) => m.id === 'dish_remapped_to_web');
+  assert.equal(remapped.categoryId, 'cat_web_specials');
+  assert.equal(remapped.posCategoryId, 'cat_staff');
+
+  // Empty categories (cat_empty_pos) & POS_ONLY categories (cat_staff) are omitted from website tabs
+  assert.deepEqual(
+    result.categories.map((c) => c.id),
+    ['ALL', 'cat_burgers', 'cat_web_specials']
+  );
+
+  // Firestore rules block ordering hidden POS-only items directly via API
+  assert.equal(
+    rulesText.includes("get(/databases/$(database)/documents/menu/$(items[0].id)).data.get('showOnWebsite', true) != false"),
+    true
+  );
+
+  // AI Assistant menu fallback receives only visible website items under website category names
+  const { buildLocalMenuFallback } = loadAiLogic();
+  const aiResp = buildLocalMenuFallback('Chai or Zinger under 2000', result.menuItems, result.categories, [], 'DELIVERY');
+  assert.equal(aiResp.recommendedItemIds.includes('dish_hidden'), false);
+  assert.equal(aiResp.reply.includes('Secret Staff Chai'), false);
+});
