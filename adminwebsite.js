@@ -26,8 +26,6 @@ import {
 import {
     getStorage,
     ref,
-    uploadBytes,
-    getDownloadURL,
     deleteObject
 } from "https://www.gstatic.com/firebasejs/10.8.0/firebase-storage.js";
 import { firebaseConfig } from "./firebase-config.js";
@@ -47,8 +45,14 @@ const ADMIN_EMAILS = [
 
 const MAX_BANNER_FILES = 5;
 const MAX_BANNER_BYTES = 5 * 1024 * 1024;
+const MAX_BANNER_DOC_IMAGE_BYTES = 780 * 1024;
+const MAX_BANNER_DOC_BYTES = 900 * 1024;
+const MAX_SINGLE_BANNER_IMAGE_BYTES = 260 * 1024;
 const ALLOWED_IMAGE_TYPES = new Set(["image/jpeg", "image/png", "image/webp", "image/gif"]);
 const MAX_AI_FAQS = 15;
+
+let selectedBannerFiles = [];
+let bannerPreviewObjectUrls = [];
 
 const $ = (id) => document.getElementById(id);
 
@@ -83,6 +87,126 @@ function parseLocalEndOfDay(dateStr) {
 function isValidBannerLink(url) {
     if (!url) return true;
     return /^https?:\/\//i.test(url) || url.startsWith("/");
+}
+
+function isStorageUrl(url) {
+    return /^(?:https?:\/\/|gs:\/\/)/i.test(String(url ?? "").trim());
+}
+
+function getSafeImageUrl(url) {
+    const trimmed = String(url ?? "").trim();
+    if (!trimmed) return "";
+    if (/^https?:\/\//i.test(trimmed) || trimmed.startsWith("/")) {
+        return trimmed;
+    }
+    if (/^data:image\/(?:jpeg|jpg|png|webp|gif);base64,[A-Za-z0-9+/=\s]+$/i.test(trimmed)) {
+        return trimmed;
+    }
+    return "";
+}
+
+function mergeBannerFiles(
+    existingFiles,
+    incomingFiles,
+    maxFiles = MAX_BANNER_FILES,
+    maxBytes = MAX_BANNER_BYTES,
+    allowedTypes = ALLOWED_IMAGE_TYPES
+) {
+    const current = Array.isArray(existingFiles) ? existingFiles.slice() : [];
+    const incoming = Array.from(incomingFiles || []);
+    if (!incoming.length) {
+        return { files: current, addedCount: 0, skippedDuplicates: 0, error: null };
+    }
+
+    const seen = new Set(
+        current.map((f) => `${f.name}::${f.size}::${f.lastModified ?? 0}`)
+    );
+    const accepted = [];
+    let skippedDuplicates = 0;
+
+    for (const file of incoming) {
+        if (!file || !allowedTypes.has(file.type)) {
+            return {
+                files: current,
+                addedCount: 0,
+                skippedDuplicates: 0,
+                error: `Unsupported image format: ${file?.name || "file"}. Use JPEG, PNG, WebP, or GIF.`
+            };
+        }
+        if (file.size > maxBytes) {
+            return {
+                files: current,
+                addedCount: 0,
+                skippedDuplicates: 0,
+                error: `${file.name} exceeds the 5 MB limit.`
+            };
+        }
+        const key = `${file.name}::${file.size}::${file.lastModified ?? 0}`;
+        if (seen.has(key)) {
+            skippedDuplicates += 1;
+            continue;
+        }
+        seen.add(key);
+        accepted.push(file);
+    }
+
+    if (current.length + accepted.length > maxFiles) {
+        return {
+            files: current,
+            addedCount: 0,
+            skippedDuplicates,
+            error: current.length >= maxFiles
+                ? `You already selected ${maxFiles} images (the maximum). Remove one to add another.`
+                : `You can upload at most ${maxFiles} images total (${current.length} already selected).`
+        };
+    }
+
+    return {
+        files: [...current, ...accepted],
+        addedCount: accepted.length,
+        skippedDuplicates,
+        error: null
+    };
+}
+
+function removeBannerFileAt(existingFiles, index) {
+    const current = Array.isArray(existingFiles) ? existingFiles : [];
+    if (!Number.isInteger(index) || index < 0 || index >= current.length) {
+        return current.slice();
+    }
+    return current.filter((_, idx) => idx !== index);
+}
+
+function getTargetBannerImageBudget(
+    fileCount,
+    maxTotalBytes = MAX_BANNER_DOC_IMAGE_BYTES,
+    maxSingleBytes = MAX_SINGLE_BANNER_IMAGE_BYTES
+) {
+    return Math.min(maxSingleBytes, Math.floor(maxTotalBytes / Math.max(1, Number(fileCount) || 1)));
+}
+
+function estimateBannerPayloadBytes(payload) {
+    const serialized = JSON.stringify(payload ?? {});
+    return typeof TextEncoder !== "undefined"
+        ? new TextEncoder().encode(serialized).length
+        : serialized.length;
+}
+
+function getFriendlyBannerError(error) {
+    if (error?.userMessage) {
+        return error.userMessage;
+    }
+    const code = error?.code || "";
+    if (code === "permission-denied") {
+        return "Permission denied. Please sign in with an authorized admin account.";
+    }
+    if (code === "resource-exhausted" || code === "invalid-argument") {
+        return "Selected images are too large to save together. Try fewer or smaller images.";
+    }
+    if (code === "unavailable" || code === "deadline-exceeded") {
+        return "Network error while saving banner. Check your connection and try again.";
+    }
+    return "Could not create banner. Please try again.";
 }
 
 function getFriendlyAuthError(error) {
@@ -149,6 +273,7 @@ function clearAdminTables() {
     ["aiHoursField", "aiDeliveryField", "aiFoodNotesField", "aiDealsField", "aiInstructionsField"].forEach(id => {
         if ($(id)) $(id).value = "";
     });
+    clearSelectedBannerFiles();
 }
 
 function startNewOrderListener() {
@@ -388,7 +513,7 @@ function renderOrders(orders) {
                     <div class="min-w-0">
                         <div class="flex items-center gap-2 flex-wrap">
                             <h3 class="font-bold text-gray-900">${escapeHTML(customer.name || "Customer")}</h3>
-                            <span class="text-xs font-bold uppercase text-orange-600">${escapeHTML(order.status || "Pending")}</span>
+                            <span class="text-xs font-bold uppercase text-brand-red">${escapeHTML(order.status || "Pending")}</span>
                         </div>
                         <p class="text-sm text-gray-500">${escapeHTML(formatDate(order.createdAt))} · ${escapeHTML(order.orderType || "Order")}</p>
                         <p class="text-sm text-gray-700 mt-2">${escapeHTML(items || "No items recorded")}</p>
@@ -571,8 +696,8 @@ async function loadCoupons() {
     }
 }
 
-// ===== Image Compression Utility =====
-async function compressImage(file, maxWidth = 1200, quality = 0.8) {
+// ===== Adaptive Image Compression for Spark-Free Firestore Banners =====
+async function compressImageForFirestore(file, targetBytes = MAX_SINGLE_BANNER_IMAGE_BYTES) {
     return new Promise((resolve, reject) => {
         const reader = new FileReader();
         reader.readAsDataURL(file);
@@ -580,115 +705,177 @@ async function compressImage(file, maxWidth = 1200, quality = 0.8) {
             const img = new Image();
             img.src = event.target.result;
             img.onload = () => {
-                const canvas = document.createElement("canvas");
-                let width = img.width;
-                let height = img.height;
-
-                // Scale down if too large
-                if (width > maxWidth) {
-                    height = Math.round((height * maxWidth) / width);
-                    width = maxWidth;
+                if (!img.width || !img.height) {
+                    const err = new Error("Empty image dimensions");
+                    err.userMessage = `Could not read image "${file.name}". Please choose a valid image file.`;
+                    reject(err);
+                    return;
                 }
 
-                canvas.width = width;
-                canvas.height = height;
-
+                const canvas = document.createElement("canvas");
                 const ctx = canvas.getContext("2d");
-                ctx.fillStyle = "#ffffff";
-                ctx.fillRect(0, 0, width, height);
-                ctx.drawImage(img, 0, 0, width, height);
+                if (!ctx) {
+                    reject(new Error("Canvas 2D context unavailable"));
+                    return;
+                }
 
-                const compressedDataUrl = canvas.toDataURL("image/jpeg", quality);
-                resolve(compressedDataUrl);
+                const steps = [
+                    [960, 0.8],
+                    [960, 0.68],
+                    [800, 0.6],
+                    [680, 0.52],
+                    [560, 0.44],
+                    [480, 0.36],
+                    [400, 0.3],
+                    [320, 0.25]
+                ];
+
+                let bestDataUrl = "";
+                for (const [maxDim, quality] of steps) {
+                    const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
+                    const width = Math.max(1, Math.round(img.width * scale));
+                    const height = Math.max(1, Math.round(img.height * scale));
+
+                    canvas.width = width;
+                    canvas.height = height;
+                    ctx.fillStyle = "#ffffff";
+                    ctx.fillRect(0, 0, width, height);
+                    ctx.drawImage(img, 0, 0, width, height);
+
+                    const compressedDataUrl = canvas.toDataURL("image/jpeg", quality);
+                    bestDataUrl = compressedDataUrl;
+                    if (compressedDataUrl.length <= targetBytes) {
+                        resolve(compressedDataUrl);
+                        return;
+                    }
+                }
+
+                resolve(bestDataUrl);
             };
-            img.onerror = reject;
+            img.onerror = () => {
+                const err = new Error(`Image decode failed for ${file.name}`);
+                err.userMessage = `Could not read image "${file.name}". Please choose a valid image file.`;
+                reject(err);
+            };
         };
-        reader.onerror = reject;
+        reader.onerror = () => {
+            const err = new Error(`File read failed for ${file.name}`);
+            err.userMessage = `Could not read image "${file.name}". Please try selecting it again.`;
+            reject(err);
+        };
     });
 }
 
-// ===== DataURL to Blob =====
-function dataURLToBlob(dataURL) {
-    const arr = dataURL.split(",");
-    const mime = arr[0].match(/:(.*?);/)[1];
-    const bstr = atob(arr[1]);
-    let n = bstr.length;
-    const u8arr = new Uint8Array(n);
-    while (n--) {
-        u8arr[n] = bstr.charCodeAt(n);
+// ===== Multi-Image Accumulator & Preview Handlers =====
+function revokeBannerPreviewUrls() {
+    bannerPreviewObjectUrls.forEach((url) => URL.revokeObjectURL(url));
+    bannerPreviewObjectUrls = [];
+}
+
+function clearSelectedBannerFiles() {
+    selectedBannerFiles = [];
+    if ($("bannerImagesField")) {
+        $("bannerImagesField").value = "";
     }
-    return new Blob([u8arr], { type: mime });
+    revokeBannerPreviewUrls();
+    if ($("imagePreviewContainer")) {
+        $("imagePreviewContainer").classList.add("hidden");
+    }
+    if ($("imagePreview")) {
+        $("imagePreview").innerHTML = "";
+    }
+    if ($("bannerImageCount")) {
+        $("bannerImageCount").textContent = `0 / ${MAX_BANNER_FILES} images selected`;
+    }
 }
 
-// ===== Upload Image to Firebase Storage =====
-async function uploadImage(file, bannerId, index) {
-    const compressedDataUrl = await compressImage(file);
-    const blob = dataURLToBlob(compressedDataUrl);
-
-    const storageRef = ref(storage, `banners/${bannerId}/image_${index}_${Date.now()}.jpg`);
-    await uploadBytes(storageRef, blob, { contentType: "image/jpeg" });
-
-    return await getDownloadURL(storageRef);
-}
-
-// ===== Image Preview Handler =====
-$("bannerImagesField")?.addEventListener("change", (event) => {
-    const files = Array.from(event.target.files || []);
+function renderBannerPreviews() {
     const previewContainer = $("imagePreviewContainer");
     const preview = $("imagePreview");
+    const countEl = $("bannerImageCount");
 
-    if (!files.length) {
-        previewContainer.classList.add("hidden");
-        return;
-    }
+    if (!previewContainer || !preview) return;
 
-    if (files.length > MAX_BANNER_FILES) {
-        setFormMessage("bannerFormMessage", `Please select at most ${MAX_BANNER_FILES} images.`);
-        event.target.value = "";
-        previewContainer.classList.add("hidden");
-        return;
-    }
-
-    for (const file of files) {
-        if (!ALLOWED_IMAGE_TYPES.has(file.type)) {
-            setFormMessage("bannerFormMessage", `Unsupported image format: ${file.name}. Use JPEG, PNG, WebP, or GIF.`);
-            event.target.value = "";
-            previewContainer.classList.add("hidden");
-            return;
-        }
-        if (file.size > MAX_BANNER_BYTES) {
-            setFormMessage("bannerFormMessage", `${file.name} exceeds the 5 MB limit.`);
-            event.target.value = "";
-            previewContainer.classList.add("hidden");
-            return;
-        }
-    }
-
-    hideFormMessage("bannerFormMessage");
-    previewContainer.classList.remove("hidden");
+    revokeBannerPreviewUrls();
     preview.innerHTML = "";
 
-    files.forEach((file, index) => {
-        const reader = new FileReader();
-        reader.readAsDataURL(file);
-        reader.onload = (e) => {
-            const div = document.createElement("div");
-            div.className = "relative";
+    if (countEl) {
+        countEl.textContent = `${selectedBannerFiles.length} / ${MAX_BANNER_FILES} image${selectedBannerFiles.length === 1 ? "" : "s"} selected`;
+    }
 
-            const img = document.createElement("img");
-            img.src = e.target.result;
-            img.alt = `Banner preview ${index + 1}`;
-            img.className = "w-full h-20 object-cover rounded-lg border border-gray-200";
+    if (!selectedBannerFiles.length) {
+        previewContainer.classList.add("hidden");
+        return;
+    }
 
-            const badge = document.createElement("span");
-            badge.className = "absolute -top-2 -right-2 bg-orange-500 text-white text-xs w-5 h-5 rounded-full flex items-center justify-center";
-            badge.textContent = String(index + 1);
+    previewContainer.classList.remove("hidden");
 
-            div.appendChild(img);
-            div.appendChild(badge);
-            preview.appendChild(div);
-        };
+    selectedBannerFiles.forEach((file, index) => {
+        const card = document.createElement("div");
+        card.className = "relative bg-brand-cream/40 border border-brand-sand rounded-xl p-1.5";
+
+        const img = document.createElement("img");
+        const objectUrl = URL.createObjectURL(file);
+        bannerPreviewObjectUrls.push(objectUrl);
+        img.src = objectUrl;
+        img.alt = `Banner preview ${index + 1}`;
+        img.className = "w-full h-20 object-cover rounded-lg border border-brand-sand";
+
+        const badge = document.createElement("span");
+        badge.className = "absolute -top-2 -left-2 bg-brand-red text-white text-xs font-bold w-5 h-5 rounded-full flex items-center justify-center shadow";
+        badge.textContent = String(index + 1);
+
+        const removeBtn = document.createElement("button");
+        removeBtn.type = "button";
+        removeBtn.className = "remove-banner-preview absolute -top-2 -right-2 bg-brand-espresso hover:bg-brand-red text-white text-xs w-5 h-5 rounded-full flex items-center justify-center shadow transition-colors";
+        removeBtn.dataset.removeBannerIndex = String(index);
+        removeBtn.setAttribute("aria-label", `Remove banner image ${index + 1}`);
+        removeBtn.innerHTML = '<i class="fa-solid fa-xmark" aria-hidden="true"></i>';
+
+        const nameLabel = document.createElement("p");
+        nameLabel.className = "mt-1 text-[11px] text-brand-muted truncate";
+        nameLabel.textContent = file.name;
+
+        card.appendChild(img);
+        card.appendChild(badge);
+        card.appendChild(removeBtn);
+        card.appendChild(nameLabel);
+        preview.appendChild(card);
     });
+}
+
+$("bannerImagesField")?.addEventListener("change", (event) => {
+    const incomingFiles = Array.from(event.target.files || []);
+    event.target.value = "";
+    if (!incomingFiles.length) return;
+
+    const result = mergeBannerFiles(selectedBannerFiles, incomingFiles);
+    if (result.error) {
+        setFormMessage("bannerFormMessage", result.error);
+        return;
+    }
+
+    selectedBannerFiles = result.files;
+    if (result.addedCount === 0 && result.skippedDuplicates > 0) {
+        setFormMessage("bannerFormMessage", "That image is already selected. Pick another image to add.", false);
+    } else {
+        hideFormMessage("bannerFormMessage");
+    }
+    renderBannerPreviews();
+});
+
+$("imagePreview")?.addEventListener("click", (event) => {
+    const removeBtn = event.target.closest(".remove-banner-preview");
+    if (!removeBtn) return;
+    const index = Number(removeBtn.dataset.removeBannerIndex);
+    selectedBannerFiles = removeBannerFileAt(selectedBannerFiles, index);
+    hideFormMessage("bannerFormMessage");
+    renderBannerPreviews();
+});
+
+$("clearBannerImagesBtn")?.addEventListener("click", () => {
+    clearSelectedBannerFiles();
+    hideFormMessage("bannerFormMessage");
 });
 
 // ===== Banner Management =====
@@ -717,14 +904,24 @@ async function loadBanners() {
             const safeTitle = escapeHTML(data.title || "Banner");
             const safeDescription = escapeHTML(data.description || "No description");
             const safeType = escapeHTML(data.type || "promo");
-            const imageCount = Array.isArray(data.imageUrls) ? data.imageUrls.length : 0;
+            const imageUrls = Array.isArray(data.imageUrls) ? data.imageUrls : [];
+            const imageCount = imageUrls.length;
+            const previewThumbs = imageUrls
+                .slice(0, 3)
+                .map(url => getSafeImageUrl(url))
+                .filter(Boolean)
+                .map((safeUrl, idx) => `<img src="${escapeHTML(safeUrl)}" alt="${safeTitle} ${idx + 1}" class="w-10 h-10 rounded-lg object-cover border border-brand-sand shrink-0">`)
+                .join("");
 
             return `
                 <div class="flex flex-col sm:flex-row justify-between items-start sm:items-center border border-gray-100 rounded-2xl p-3 gap-3">
-                    <div class="flex-1">
-                        <div class="font-bold text-sm">${safeTitle}</div>
-                        <div class="text-xs text-gray-500">${safeDescription}</div>
-                        <div class="text-xs text-gray-500 mt-1">${safeType} · ${imageCount} image${imageCount !== 1 ? 's' : ''}</div>
+                    <div class="flex items-center gap-3 flex-1 min-w-0">
+                        ${previewThumbs ? `<div class="flex items-center gap-1.5 shrink-0">${previewThumbs}</div>` : ""}
+                        <div class="min-w-0">
+                            <div class="font-bold text-sm truncate">${safeTitle}</div>
+                            <div class="text-xs text-gray-500 truncate">${safeDescription}</div>
+                            <div class="text-xs text-gray-500 mt-1">${safeType} · ${imageCount} image${imageCount !== 1 ? 's' : ''}</div>
+                        </div>
                     </div>
                     <div class="flex items-center gap-2 w-full sm:w-auto">
                         <button type="button" data-id="${safeId}" data-active="${Boolean(data.active)}" class="toggle-banner text-xs px-3 py-1.5 rounded-full ${data.active ? "bg-green-100 text-green-700" : "bg-gray-100 text-gray-500"} flex-1 sm:flex-none">
@@ -759,7 +956,7 @@ async function loadBanners() {
                 const urls = Array.isArray(banner?.imageUrls) ? banner.imageUrls : [];
                 try {
                     await Promise.allSettled(
-                        urls.map(url => deleteObject(ref(storage, url)))
+                        urls.filter(isStorageUrl).map(url => deleteObject(ref(storage, url)))
                     );
                     await deleteDoc(doc(db, "banners", id));
                     await loadBanners();
@@ -779,7 +976,16 @@ async function loadBanners() {
 $("bannerForm")?.addEventListener("submit", async (event) => {
     event.preventDefault();
 
-    const files = Array.from($("bannerImagesField").files || []);
+    let files = selectedBannerFiles.slice();
+    if (!files.length && $("bannerImagesField")?.files?.length) {
+        const fallbackMerge = mergeBannerFiles([], Array.from($("bannerImagesField").files));
+        if (fallbackMerge.error) {
+            setFormMessage("bannerFormMessage", fallbackMerge.error);
+            return;
+        }
+        files = fallbackMerge.files;
+    }
+
     const title = $("bannerTitleField").value.trim();
     const description = $("bannerDescriptionField").value.trim();
     const link = $("bannerLinkField").value.trim();
@@ -810,37 +1016,53 @@ $("bannerForm")?.addEventListener("submit", async (event) => {
     }
 
     submitBtn.disabled = true;
-    submitBtn.innerHTML = `<i class="fa-solid fa-spinner fa-spin mr-2"></i> Uploading...`;
 
     try {
         const bannerId = `banner_${Date.now()}`;
+        const perImageBudget = getTargetBannerImageBudget(files.length);
 
         const imageUrls = [];
         for (let i = 0; i < files.length; i++) {
-            const url = await uploadImage(files[i], bannerId, i);
-            imageUrls.push(url);
+            submitBtn.innerHTML = `<i class="fa-solid fa-spinner fa-spin mr-2"></i> Processing ${i + 1} / ${files.length}...`;
+            const dataUrl = await compressImageForFirestore(files[i], perImageBudget);
+            imageUrls.push(dataUrl);
         }
 
-        await setDoc(doc(db, "banners", bannerId), {
+        const payload = {
             imageUrls,
             title,
             description,
             link,
             type,
             active,
-            order: 0,
+            order: 0
+        };
+
+        if (estimateBannerPayloadBytes(payload) > MAX_BANNER_DOC_BYTES) {
+            const sizeError = new Error("Banner document exceeds safe Firestore payload cap");
+            sizeError.userMessage = "Selected images are too large to save together. Try fewer or smaller images.";
+            throw sizeError;
+        }
+
+        submitBtn.innerHTML = `<i class="fa-solid fa-spinner fa-spin mr-2"></i> Saving banner...`;
+        await setDoc(doc(db, "banners", bannerId), {
+            ...payload,
             createdAt: serverTimestamp()
         });
 
-        setFormMessage("bannerFormMessage", `Banner created with ${imageUrls.length} image(s).`, false);
+        setFormMessage(
+            "bannerFormMessage",
+            `Banner created with ${imageUrls.length} image${imageUrls.length === 1 ? "" : "s"}.`,
+            false
+        );
         $("bannerForm").reset();
-        $("imagePreviewContainer").classList.add("hidden");
+        clearSelectedBannerFiles();
 
         await loadBanners();
 
     } catch (error) {
         console.error("Banner creation error:", error);
-        setFormMessage("bannerFormMessage", "Could not create banner. Please try again.");
+        setFormMessage("bannerFormMessage", getFriendlyBannerError(error));
     } finally {
         submitBtn.disabled = false;
         submitBtn.textContent = "Create Banner";
@@ -886,7 +1108,7 @@ function createAiFaqRow(faq = { question: "", answer: "" }) {
     qInput.maxLength = 160;
     qInput.placeholder = "Customer question (e.g. Is parking available?)";
     qInput.setAttribute("aria-label", "FAQ Question");
-    qInput.className = "ai-faq-question w-full px-3.5 py-2.5 rounded-xl border border-gray-200 bg-white text-sm outline-none focus:ring-4 focus:ring-orange-100";
+    qInput.className = "ai-faq-question w-full px-3.5 py-2.5 rounded-xl border border-gray-200 bg-white text-sm outline-none focus:ring-4 focus:ring-brand-red/15";
     qInput.value = String(faq?.question ?? "");
 
     const aInput = document.createElement("input");
@@ -894,7 +1116,7 @@ function createAiFaqRow(faq = { question: "", answer: "" }) {
     aInput.maxLength = 350;
     aInput.placeholder = "Exact answer AI should give";
     aInput.setAttribute("aria-label", "FAQ Answer");
-    aInput.className = "ai-faq-answer w-full px-3.5 py-2.5 rounded-xl border border-gray-200 bg-white text-sm outline-none focus:ring-4 focus:ring-orange-100";
+    aInput.className = "ai-faq-answer w-full px-3.5 py-2.5 rounded-xl border border-gray-200 bg-white text-sm outline-none focus:ring-4 focus:ring-brand-red/15";
     aInput.value = String(faq?.answer ?? "");
 
     const removeBtn = document.createElement("button");

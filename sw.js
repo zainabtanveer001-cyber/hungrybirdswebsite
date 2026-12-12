@@ -1,4 +1,4 @@
-const CACHE_NAME = 'hungrybirds-cache-v16';
+const CACHE_NAME = 'hungrybirds-cache-v17';
 const ASSETS = [
   '/',
   '/index.html',

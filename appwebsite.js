@@ -153,6 +153,18 @@ function getSafeUrl(url) {
     return "";
 }
 
+function getSafeImageUrl(url) {
+    const trimmed = String(url ?? "").trim();
+    if (!trimmed) return "";
+    if (/^https?:\/\//i.test(trimmed) || trimmed.startsWith("/")) {
+        return trimmed;
+    }
+    if (/^data:image\/(?:jpeg|jpg|png|webp|gif);base64,[A-Za-z0-9+/=\s]+$/i.test(trimmed)) {
+        return trimmed;
+    }
+    return "";
+}
+
 const STAFF_EMAILS = new Set(["owner@hungrybirds.com", "rehan@hungrybirds-pos.local"]);
 
 function isStaffEmail(email) {
@@ -3385,8 +3397,13 @@ function renderBannerCarousel() {
         return;
     }
 
+    if (currentBannerIndex >= allSlides.length) {
+        currentBannerIndex = 0;
+    }
+
     slidesWrapper.innerHTML = allSlides.map((slide, index) => {
         const safeLink = getSafeUrl(slide.banner.link);
+        const safeImageUrl = getSafeImageUrl(slide.imageUrl) || FALLBACK_SVG_IMAGE;
         const linkOpenTag = safeLink
             ? `<a href="${escapeHTML(safeLink)}" target="_blank" rel="noopener noreferrer" class="block h-full focus:outline-none">`
             : "";
@@ -3420,7 +3437,7 @@ function renderBannerCarousel() {
                 <!-- Image Display -->
                 <div class="flex-shrink-0">
                     <img
-                        src="${escapeHTML(slide.imageUrl || FALLBACK_SVG_IMAGE)}"
+                        src="${escapeHTML(safeImageUrl)}"
                         alt="${escapeHTML(slide.banner.title)}"
                         class="banner-slide-img w-24 h-24 sm:w-32 sm:h-32 md:w-40 md:h-40 rounded-2xl object-cover shadow-lg ring-4 ring-white/20"
                         loading="lazy"

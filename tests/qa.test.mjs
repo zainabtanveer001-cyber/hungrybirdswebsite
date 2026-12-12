@@ -56,6 +56,7 @@ function loadAppLogic(initialState = {}) {
   const fnNames = [
     'escapeHTML',
     'getSafeUrl',
+    'getSafeImageUrl',
     'getFriendlyAuthError',
     'getCartSubtotal',
     'getDiscountAmount',
@@ -92,9 +93,35 @@ function loadAppLogic(initialState = {}) {
 }
 
 function loadAdminHelpers() {
-  const fnNames = ['formatDate', 'parseLocalEndOfDay', 'isValidBannerLink', 'escapeHTML'];
+  const fnNames = [
+    'formatDate',
+    'parseLocalEndOfDay',
+    'isValidBannerLink',
+    'isStorageUrl',
+    'getSafeImageUrl',
+    'mergeBannerFiles',
+    'removeBannerFileAt',
+    'getTargetBannerImageBudget',
+    'estimateBannerPayloadBytes',
+    'getFriendlyBannerError',
+    'escapeHTML',
+  ];
   const snippets = fnNames.map((n) => extractFunctionSource(adminJs, n)).join('\n\n');
-  const context = { Date, Number, String };
+  const context = {
+    MAX_BANNER_FILES: 5,
+    MAX_BANNER_BYTES: 5 * 1024 * 1024,
+    MAX_BANNER_DOC_IMAGE_BYTES: 780 * 1024,
+    MAX_SINGLE_BANNER_IMAGE_BYTES: 260 * 1024,
+    ALLOWED_IMAGE_TYPES: new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif']),
+    Date,
+    Number,
+    String,
+    Array,
+    Set,
+    Math,
+    JSON,
+    TextEncoder,
+  };
   vm.createContext(context);
   vm.runInContext(snippets, context);
   return context;
@@ -569,9 +596,9 @@ test('US-7 | TC-040: firestore.rules preserves all 16 POS collections, uppercase
   assert.equal(rulesText.includes("orderId == 'setting_ownerPinHash' ? isAdmin() : isStaff()"), true);
 });
 
-test('US-8 | TC-041: sw-register.js heals legacy pre-v16 caches before module boot, sw.js v16 skips cross-origin & /api/ requests, and vercel.json omits conflicting outputDirectory', () => {
+test('US-8 | TC-041: sw-register.js heals legacy pre-v17 caches before module boot, sw.js v17 skips cross-origin & /api/ requests, and vercel.json omits conflicting outputDirectory', () => {
   const swRegisterJs = readRepoFile('sw-register.js');
-  assert.equal(swRegisterJs.includes('hungrybirds-cache-v16'), true);
+  assert.equal(swRegisterJs.includes('hungrybirds-cache-v17'), true);
   assert.equal(swRegisterJs.includes('caches.delete'), true);
   assert.equal(swRegisterJs.includes('reg.unregister()'), true);
   assert.equal(swRegisterJs.includes('updateViaCache: "none"'), true);
@@ -580,7 +607,7 @@ test('US-8 | TC-041: sw-register.js heals legacy pre-v16 caches before module bo
   const appModIdx = indexHtml.indexOf('src="appwebsite.js"');
   assert.equal(swRegIdx !== -1 && swRegIdx < appModIdx, true, 'sw-register.js must load before appwebsite.js in index.html');
 
-  assert.equal(swJs.includes("CACHE_NAME = 'hungrybirds-cache-v16'"), true);
+  assert.equal(swJs.includes("CACHE_NAME = 'hungrybirds-cache-v17'"), true);
   assert.equal(swJs.includes('url.origin !== self.location.origin'), true);
   assert.equal(swJs.includes("url.pathname.startsWith('/api/')"), true);
   assert.equal(swJs.includes("cache: 'no-cache'"), true);
@@ -589,7 +616,7 @@ test('US-8 | TC-041: sw-register.js heals legacy pre-v16 caches before module bo
 
   const headerSources = (vercelJson.headers || []).map((h) => h.source);
   assert.equal(headerSources.some((s) => s.includes('(sw|sw-register)')), false, 'vercel.json should use literal SW route paths rather than regex alternation');
-  for (const literalPath of ['/api/chat', '/api/auth/send-code', '/api/auth/verify-code', '/ai-assistant.js', '/sw.js', '/sw-register.js', '/appwebsite.js', '/adminwebsite.js', '/index.html', '/']) {
+  for (const literalPath of ['/api/chat', '/api/auth/send-code', '/api/auth/verify-code', '/ai-assistant.js', '/sw.js', '/sw-register.js', '/appwebsite.js', '/adminwebsite.js', '/index.html', '/admin.html', '/']) {
     const rule = (vercelJson.headers || []).find((h) => h.source === literalPath);
     assert.ok(rule, `Missing explicit Cache-Control header rule for ${literalPath} in vercel.json`);
     assert.equal(
@@ -1930,4 +1957,115 @@ test('US-MENU-1..3 | TC-057: Website filters showOnWebsite=false and POS_ONLY it
   const aiResp = buildLocalMenuFallback('Chai or Zinger under 2000', result.menuItems, result.categories, [], 'DELIVERY');
   assert.equal(aiResp.recommendedItemIds.includes('dish_hidden'), false);
   assert.equal(aiResp.reply.includes('Secret Staff Chai'), false);
+});
+
+test('US-9 | TC-058: Admin banner uploader supports incremental multi-image selection and Spark-safe Firestore storage without Storage 402 dependency', () => {
+  const {
+    isStorageUrl,
+    getSafeImageUrl: getAdminSafeImageUrl,
+    mergeBannerFiles,
+    removeBannerFileAt,
+    getTargetBannerImageBudget,
+    estimateBannerPayloadBytes,
+    getFriendlyBannerError,
+  } = loadAdminHelpers();
+
+  const f1 = { name: 'deal-1.jpg', size: 120000, type: 'image/jpeg', lastModified: 1001 };
+  const f2 = { name: 'deal-2.png', size: 180000, type: 'image/png', lastModified: 1002 };
+  const f3 = { name: 'deal-3.webp', size: 220000, type: 'image/webp', lastModified: 1003 };
+  const f4 = { name: 'deal-4.gif', size: 150000, type: 'image/gif', lastModified: 1004 };
+  const f5 = { name: 'deal-5.jpg', size: 250000, type: 'image/jpeg', lastModified: 1005 };
+  const f6 = { name: 'deal-6.jpg', size: 110000, type: 'image/jpeg', lastModified: 1006 };
+
+  // Accumulate across separate file chooser picks: 1 + 2 + 2 = 5
+  const pick1 = mergeBannerFiles([], [f1]);
+  assert.equal(pick1.error, null);
+  assert.equal(pick1.addedCount, 1);
+  assert.equal(pick1.files.length, 1);
+
+  const pick2 = mergeBannerFiles(pick1.files, [f2, f3]);
+  assert.equal(pick2.error, null);
+  assert.equal(pick2.addedCount, 2);
+  assert.equal(pick2.files.length, 3);
+
+  // Deduplicates identical file re-picks while keeping distinct new files
+  const pick3WithDup = mergeBannerFiles(pick2.files, [f2, f4, f5]);
+  assert.equal(pick3WithDup.error, null);
+  assert.equal(pick3WithDup.skippedDuplicates, 1);
+  assert.equal(pick3WithDup.addedCount, 2);
+  assert.equal(pick3WithDup.files.length, 5);
+
+  // Rejects >5 total without losing existing 5 files
+  const overMax = mergeBannerFiles(pick3WithDup.files, [f6]);
+  assert.ok(overMax.error);
+  assert.equal(overMax.files.length, 5);
+
+  // Rejects invalid MIME type and >5 MB without losing existing selections
+  const badMime = mergeBannerFiles(pick2.files, [{ name: 'doc.pdf', size: 1000, type: 'application/pdf', lastModified: 2 }]);
+  assert.ok(badMime.error);
+  assert.equal(badMime.files.length, 3);
+
+  const oversized = mergeBannerFiles(pick2.files, [{ name: 'huge.jpg', size: 6 * 1024 * 1024, type: 'image/jpeg', lastModified: 3 }]);
+  assert.ok(oversized.error);
+  assert.equal(oversized.files.length, 3);
+
+  // Removal helper removes clicked index safely & ignores out-of-bounds
+  const afterRemove = removeBannerFileAt(pick2.files, 1);
+  assert.deepEqual(
+    Array.from(afterRemove, (f) => f.name),
+    ['deal-1.jpg', 'deal-3.webp']
+  );
+  assert.equal(removeBannerFileAt(pick2.files, 99).length, 3);
+  assert.equal(removeBannerFileAt(pick2.files, -1).length, 3);
+
+  // Compression budget & payload estimation keep 1..5 images safely under Firestore 1 MB limit
+  for (const count of [1, 2, 3, 4, 5]) {
+    const budget = getTargetBannerImageBudget(count);
+    assert.equal(budget > 0 && budget <= 260 * 1024, true);
+    assert.equal(budget * count <= 780 * 1024, true);
+  }
+  const fakePayloadBytes = estimateBannerPayloadBytes({
+    imageUrls: Array.from({ length: 5 }, () => 'data:image/jpeg;base64,' + 'A'.repeat(140000)),
+    title: 'Weekend Feast',
+    description: 'Flat 20% off',
+    link: '/menu',
+    type: 'deal',
+  });
+  assert.equal(fakePayloadBytes < 900 * 1024, true);
+
+  // Storage URL detection skips data: URLs while preserving cleanup for legacy Storage URLs
+  assert.equal(isStorageUrl('https://firebasestorage.googleapis.com/v0/b/x/o/y.jpg'), true);
+  assert.equal(isStorageUrl('gs://hungry-birds-3e16f/banners/b1/img.jpg'), true);
+  assert.equal(isStorageUrl('data:image/jpeg;base64,/9j/4AAQ'), false);
+
+  // Friendly error mapping
+  assert.equal(getFriendlyBannerError({ code: 'permission-denied' }).includes('Permission denied'), true);
+  assert.equal(getFriendlyBannerError({ code: 'resource-exhausted' }).includes('too large'), true);
+  assert.equal(getFriendlyBannerError({ userMessage: 'Custom read failure' }), 'Custom read failure');
+  assert.equal(getFriendlyBannerError(new Error('unknown')), 'Could not create banner. Please try again.');
+
+  // Image URL sanitizer across both admin and storefront allows safe raster data URLs and blocks XSS payloads
+  const { getSafeImageUrl: getStoreImageUrl } = loadAppLogic();
+  for (const fn of [getAdminSafeImageUrl, getStoreImageUrl]) {
+    assert.equal(fn('https://hungrybirds.pk/banner.jpg'), 'https://hungrybirds.pk/banner.jpg');
+    assert.equal(fn('/assets/hero-feast.jpg'), '/assets/hero-feast.jpg');
+    assert.equal(fn('data:image/jpeg;base64,/9j/4AAQSkZJRg=='), 'data:image/jpeg;base64,/9j/4AAQSkZJRg==');
+    assert.equal(fn('javascript:alert(1)'), '');
+    assert.equal(fn('data:text/html,<script>alert(1)</script>'), '');
+    assert.equal(fn('data:image/svg+xml,<svg onload=alert(1)>'), '');
+  }
+
+  // DOM & bundle contracts in admin.html and adminwebsite.js
+  const bannerInputTag = adminHtml.match(/<input\b[^>]*id="bannerImagesField"[^>]*>/)?.[0] || '';
+  assert.equal(/\bmultiple\b/.test(bannerInputTag), true, '#bannerImagesField must allow multiple selection');
+  assert.equal(/\brequired\b/.test(bannerInputTag), false, '#bannerImagesField must not block submit when files are accumulated in JS');
+  assert.equal(adminHtml.includes('id="bannerImageCount"'), true);
+  assert.equal(adminHtml.includes('id="clearBannerImagesBtn"'), true);
+  const bannerLinkTag = adminHtml.match(/<input\b[^>]*id="bannerLinkField"[^>]*>/)?.[0] || '';
+  assert.equal(/type="text"/.test(bannerLinkTag), true, '#bannerLinkField should accept relative /menu links without failing URL input validation');
+
+  assert.equal(/\borange-\d{2,3}\b/.test(adminJs), false, 'adminwebsite.js should have zero leftover legacy orange-* utility classes');
+  assert.equal(adminJs.includes('uploadBytes('), false, 'adminwebsite.js must not call Firebase Storage uploadBytes (fails with 402 on Spark tier)');
+  assert.equal(adminJs.includes('compressImageForFirestore'), true);
+  assert.equal(/urls\.filter\(isStorageUrl\)\.map\(url\s*=>\s*deleteObject\(ref\(storage,\s*url\)\)\)/.test(adminJs), true);
 });

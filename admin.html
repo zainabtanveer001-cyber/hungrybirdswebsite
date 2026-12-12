@@ -270,21 +270,23 @@
             <h2 class="sm:col-span-2 font-bold text-lg text-brand-espresso">Create Banner</h2>
 
             <div class="sm:col-span-2">
-                <label for="bannerImagesField" class="block text-sm font-medium text-brand-espresso mb-2">Upload Images (Max 5 images, 5 MB each)</label>
+                <label for="bannerImagesField" class="block text-sm font-medium text-brand-espresso mb-2">Upload Images (Up to 5 images, 5 MB each)</label>
                 <input
                     type="file"
                     id="bannerImagesField"
                     accept="image/jpeg,image/png,image/webp,image/gif"
                     multiple
-                    required
                     class="w-full px-4 py-3 rounded-2xl border border-brand-sand outline-none focus:ring-4 focus:ring-brand-red/15 file:mr-4 file:py-2 file:px-4 file:rounded-full file:border-0 file:text-sm file:font-semibold file:bg-brand-redSoft file:text-brand-redDark hover:file:bg-brand-red/15"
                 >
-                <p class="text-xs text-brand-muted mt-1">Images will be automatically compressed for fast loading (JPEG, PNG, WebP, GIF)</p>
+                <p class="text-xs text-brand-muted mt-1">Select multiple images at once, or click Choose Files again to add more one by one (JPEG, PNG, WebP, GIF — auto-compressed).</p>
             </div>
 
             <div id="imagePreviewContainer" class="sm:col-span-2 hidden">
-                <label class="block text-sm font-medium text-brand-espresso mb-2">Image Preview</label>
-                <div id="imagePreview" class="grid grid-cols-3 gap-3"></div>
+                <div class="flex items-center justify-between gap-2 mb-2">
+                    <span id="bannerImageCount" class="text-sm font-medium text-brand-espresso">0 / 5 images selected</span>
+                    <button type="button" id="clearBannerImagesBtn" class="text-xs font-semibold text-brand-red hover:underline">Clear all</button>
+                </div>
+                <div id="imagePreview" class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 gap-3"></div>
             </div>
 
             <input
@@ -307,7 +309,8 @@
             >
 
             <input
-                type="url"
+                type="text"
+                inputmode="url"
                 id="bannerLinkField"
                 aria-label="Banner link URL (optional)"
                 placeholder="Link/URL (https://... or /...)"
