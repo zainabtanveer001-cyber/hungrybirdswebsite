@@ -596,9 +596,9 @@ test('US-7 | TC-040: firestore.rules preserves all 16 POS collections, uppercase
   assert.equal(rulesText.includes("orderId == 'setting_ownerPinHash' ? isAdmin() : isStaff()"), true);
 });
 
-test('US-8 | TC-041: sw-register.js heals legacy pre-v17 caches before module boot, sw.js v17 skips cross-origin & /api/ requests, and vercel.json omits conflicting outputDirectory', () => {
+test('US-8 | TC-041: sw-register.js heals legacy pre-v18 caches before module boot, sw.js v18 skips cross-origin & /api/ requests, and vercel.json omits conflicting outputDirectory', () => {
   const swRegisterJs = readRepoFile('sw-register.js');
-  assert.equal(swRegisterJs.includes('hungrybirds-cache-v17'), true);
+  assert.equal(swRegisterJs.includes('hungrybirds-cache-v18'), true);
   assert.equal(swRegisterJs.includes('caches.delete'), true);
   assert.equal(swRegisterJs.includes('reg.unregister()'), true);
   assert.equal(swRegisterJs.includes('updateViaCache: "none"'), true);
@@ -607,7 +607,7 @@ test('US-8 | TC-041: sw-register.js heals legacy pre-v17 caches before module bo
   const appModIdx = indexHtml.indexOf('src="appwebsite.js"');
   assert.equal(swRegIdx !== -1 && swRegIdx < appModIdx, true, 'sw-register.js must load before appwebsite.js in index.html');
 
-  assert.equal(swJs.includes("CACHE_NAME = 'hungrybirds-cache-v17'"), true);
+  assert.equal(swJs.includes("CACHE_NAME = 'hungrybirds-cache-v18'"), true);
   assert.equal(swJs.includes('url.origin !== self.location.origin'), true);
   assert.equal(swJs.includes("url.pathname.startsWith('/api/')"), true);
   assert.equal(swJs.includes("cache: 'no-cache'"), true);
@@ -2068,4 +2068,24 @@ test('US-9 | TC-058: Admin banner uploader supports incremental multi-image sele
   assert.equal(adminJs.includes('uploadBytes('), false, 'adminwebsite.js must not call Firebase Storage uploadBytes (fails with 402 on Spark tier)');
   assert.equal(adminJs.includes('compressImageForFirestore'), true);
   assert.equal(/urls\.filter\(isStorageUrl\)\.map\(url\s*=>\s*deleteObject\(ref\(storage,\s*url\)\)\)/.test(adminJs), true);
+
+  // Full-bleed responsive widescreen banner contracts (storefront + HD upload compression)
+  const renderBannerFn = extractFunctionSource(appJs, 'renderBannerCarousel');
+  assert.equal(renderBannerFn.includes('w-24 h-24 sm:w-32 sm:h-32 md:w-40 md:h-40'), false, 'Banner slide must not constrain images into tiny square thumbnails');
+  assert.equal(renderBannerFn.includes('banner-slide-bg'), true);
+  assert.equal(renderBannerFn.includes('banner-slide-img'), true);
+  assert.equal(renderBannerFn.includes('w-full h-full object-cover lg:w-auto lg:max-w-full lg:h-full lg:object-contain'), true);
+
+  const bannerSlidesTag = indexHtml.match(/<div\b[^>]*id="bannerSlides"[^>]*>/)?.[0] || '';
+  assert.equal(bannerSlidesTag.includes('aspect-[16/9]'), true, '#bannerSlides must use widescreen 16:9 ratio on mobile/tablet');
+  assert.equal(bannerSlidesTag.includes('lg:h-[460px]'), true, '#bannerSlides must use 460px desktop banner height');
+  assert.equal(indexHtml.includes('id="bannerFooterBar"'), true);
+  assert.equal(indexHtml.includes('id="bannerCaptionMeta"'), true);
+
+  const srcTailwind = readRepoFile('src/tailwind.css');
+  assert.equal(srcTailwind.includes('#promoBannerContainer:not(.hidden) + header'), true);
+  assert.equal(srcTailwind.includes('mask-image: linear-gradient'), true);
+
+  const compressFn = extractFunctionSource(adminJs, 'compressImageForFirestore');
+  assert.equal(compressFn.includes('[1280, 0.82]'), true, 'compressImageForFirestore should preserve up to 1280px HD width when budget permits');
 });

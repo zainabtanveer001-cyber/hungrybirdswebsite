@@ -671,3 +671,24 @@ input {
         opacity: 1;
     }
 }
+
+/* ---------------------------------------------------------
+   PROMO BANNER & HERO SPACING
+--------------------------------------------------------- */
+
+#promoBannerContainer:not(.hidden) + header {
+    padding-top: 1.5rem;
+}
+
+@media (min-width: 640px) {
+    #promoBannerContainer:not(.hidden) + header {
+        padding-top: 2rem;
+    }
+}
+
+@media (min-width: 1024px) {
+    .banner-slide-img {
+        -webkit-mask-image: linear-gradient(to right, transparent 0%, #000 4%, #000 96%, transparent 100%);
+        mask-image: linear-gradient(to right, transparent 0%, #000 4%, #000 96%, transparent 100%);
+    }
+}

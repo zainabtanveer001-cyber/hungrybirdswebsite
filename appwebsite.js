@@ -3318,6 +3318,7 @@ function renderMyCoupons(orderCount, coupons, couponOrders) {
 // ===== Banner Carousel =====
 // (Service Worker registration is handled early in sw-register.js)
 let bannerData = [];
+let renderedBannerSlides = [];
 let currentBannerIndex = 0;
 let bannerInterval = null;
 
@@ -3401,48 +3402,37 @@ function renderBannerCarousel() {
         currentBannerIndex = 0;
     }
 
+    renderedBannerSlides = allSlides;
+
     slidesWrapper.innerHTML = allSlides.map((slide, index) => {
         const safeLink = getSafeUrl(slide.banner.link);
         const safeImageUrl = getSafeImageUrl(slide.imageUrl) || FALLBACK_SVG_IMAGE;
+        const loadMode = index === 0 ? "eager" : "lazy";
         const linkOpenTag = safeLink
-            ? `<a href="${escapeHTML(safeLink)}" target="_blank" rel="noopener noreferrer" class="block h-full focus:outline-none">`
+            ? `<a href="${escapeHTML(safeLink)}" target="_blank" rel="noopener noreferrer" class="block relative w-full h-full focus:outline-none focus-visible:ring-2 focus-visible:ring-white">`
             : "";
         const linkCloseTag = safeLink ? `</a>` : "";
 
         return `
         <div
-            class="flex-none w-full h-full relative bg-gradient-to-r from-brand-red via-brand-redDark to-brand-espresso"
+            class="flex-none w-full h-full relative overflow-hidden bg-brand-espresso"
             data-slide-index="${index}"
         >
             ${linkOpenTag}
-            <div class="absolute inset-0 bg-black/10"></div>
-
-            <div class="relative z-10 h-full flex flex-col md:flex-row items-center justify-between p-4 sm:p-6 md:p-8 gap-4">
-                <!-- Content Side -->
-                <div class="flex-1 text-white text-center md:text-left">
-                    <h3 class="text-xl sm:text-2xl md:text-3xl font-black mb-2 sm:mb-3 leading-tight">
-                        ${escapeHTML(slide.banner.title)}
-                    </h3>
-                    ${slide.banner.description ? `
-                        <p class="text-sm sm:text-base md:text-lg text-white/90 mb-4 leading-relaxed max-w-md mx-auto md:mx-0">
-                            ${escapeHTML(slide.banner.description)}
-                        </p>
-                    ` : ""}
-                    <div class="inline-flex items-center gap-2 text-xs sm:text-sm font-semibold uppercase tracking-wide">
-                        <span class="w-2 h-2 bg-white rounded-full animate-pulse"></span>
-                        ${escapeHTML(slide.banner.type)}${safeLink ? " • Click to Learn More" : ""}
-                    </div>
-                </div>
-
-                <!-- Image Display -->
-                <div class="flex-shrink-0">
-                    <img
-                        src="${escapeHTML(safeImageUrl)}"
-                        alt="${escapeHTML(slide.banner.title)}"
-                        class="banner-slide-img w-24 h-24 sm:w-32 sm:h-32 md:w-40 md:h-40 rounded-2xl object-cover shadow-lg ring-4 ring-white/20"
-                        loading="lazy"
-                    />
-                </div>
+            <img
+                src="${escapeHTML(safeImageUrl)}"
+                alt=""
+                aria-hidden="true"
+                class="banner-slide-bg absolute inset-0 w-full h-full object-cover scale-110 blur-2xl opacity-80 brightness-90 pointer-events-none"
+                loading="${loadMode}"
+            />
+            <div class="absolute inset-0 z-10 flex items-center justify-center">
+                <img
+                    src="${escapeHTML(safeImageUrl)}"
+                    alt="${escapeHTML(slide.banner.title || "Promotional banner")}"
+                    class="banner-slide-img w-full h-full object-cover lg:w-auto lg:max-w-full lg:h-full lg:object-contain"
+                    loading="${loadMode}"
+                />
             </div>
             ${linkCloseTag}
         </div>
@@ -3452,6 +3442,8 @@ function renderBannerCarousel() {
     slidesWrapper.querySelectorAll(".banner-slide-img").forEach(img => {
         img.addEventListener("error", () => {
             img.src = FALLBACK_SVG_IMAGE;
+            const bgImg = img.closest("[data-slide-index]")?.querySelector(".banner-slide-bg");
+            if (bgImg) bgImg.src = FALLBACK_SVG_IMAGE;
         }, { once: true });
     });
 
@@ -3460,7 +3452,7 @@ function renderBannerCarousel() {
             type="button"
             data-action="go-slide"
             data-slide="${index}"
-            class="w-2 h-2 rounded-full transition-all duration-200 ${index === currentBannerIndex ? "bg-white scale-125" : "bg-white/50"}"
+            class="${index === currentBannerIndex ? "w-6 h-2 rounded-full transition-all duration-200 bg-white" : "w-2 h-2 rounded-full transition-all duration-200 bg-white/55 hover:bg-white/80"}"
             aria-label="Go to slide ${index + 1}"
         ></button>
     `).join("");
@@ -3481,6 +3473,30 @@ function getTotalSlideCount() {
     }, 0);
 }
 
+function renderActiveBannerCaption() {
+    const captionEl = $("bannerCaptionMeta");
+    if (!captionEl) return;
+
+    const slide = renderedBannerSlides[currentBannerIndex];
+    if (!slide || !slide.banner) {
+        captionEl.innerHTML = "";
+        return;
+    }
+
+    const typeText = escapeHTML(slide.banner.type || "promo");
+    const titleText = escapeHTML(slide.banner.title || "");
+    const descText = escapeHTML(slide.banner.description || "");
+    const safeLink = getSafeUrl(slide.banner.link);
+
+    captionEl.innerHTML = `
+        <span class="w-2 h-2 rounded-full bg-brand-red shrink-0" aria-hidden="true"></span>
+        <span class="text-[11px] font-bold uppercase tracking-wider text-brand-gold shrink-0">${typeText}</span>
+        ${titleText ? `<span class="text-white/40 shrink-0" aria-hidden="true">&middot;</span><span class="text-xs sm:text-sm font-extrabold tracking-tight text-white truncate">${titleText}</span>` : ""}
+        ${descText ? `<span class="hidden md:inline text-white/40 shrink-0" aria-hidden="true">&middot;</span><span class="hidden md:inline text-xs text-white/80 truncate max-w-sm">${descText}</span>` : ""}
+        ${safeLink ? `<a href="${escapeHTML(safeLink)}" target="_blank" rel="noopener noreferrer" class="ml-1 shrink-0 text-xs font-bold text-brand-gold hover:underline">View Offer &rarr;</a>` : ""}
+    `;
+}
+
 function updateBannerSlidePosition() {
     const slidesWrapper = $("bannerSlides");
     const totalSlides = getTotalSlideCount();
@@ -3493,12 +3509,14 @@ function updateBannerSlidePosition() {
     if (dots) {
         dots.forEach((dot, index) => {
             if (index === currentBannerIndex) {
-                dot.className = "w-2 h-2 rounded-full transition-all duration-200 bg-white scale-125";
+                dot.className = "w-6 h-2 rounded-full transition-all duration-200 bg-white";
             } else {
-                dot.className = "w-2 h-2 rounded-full transition-all duration-200 bg-white/50";
+                dot.className = "w-2 h-2 rounded-full transition-all duration-200 bg-white/55 hover:bg-white/80";
             }
         });
     }
+
+    renderActiveBannerCaption();
 }
 
 function goToBannerSlide(index) {

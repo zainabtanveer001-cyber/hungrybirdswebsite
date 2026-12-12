@@ -1,12 +1,12 @@
 // ===== Self-Healing Service Worker Bootstrap =====
 // Loaded as a classic same-origin script before appwebsite.js so browsers stuck on
-// legacy pre-v17 Service Workers/caches automatically purge stale cached bundles
+// legacy pre-v18 Service Workers/caches automatically purge stale cached bundles
 // and recover.
 (function bootstrapServiceWorker() {
     if (!("serviceWorker" in navigator)) return;
 
-    const CURRENT_CACHE = "hungrybirds-cache-v17";
-    const MIGRATION_FLAG = "hb_sw_migrated_v17";
+    const CURRENT_CACHE = "hungrybirds-cache-v18";
+    const MIGRATION_FLAG = "hb_sw_migrated_v18";
 
     async function recoverOrRegister() {
         try {
