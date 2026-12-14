@@ -116,7 +116,15 @@ loadCart();
 
 function saveCart() {
     try {
-        localStorage.setItem("hungryBirdsCart", JSON.stringify(cart));
+        const leanCart = cart.map(item => {
+            if (!item || typeof item !== "object") return item;
+            if (typeof item.img === "string" && item.img.startsWith("data:")) {
+                const { img, ...rest } = item;
+                return rest;
+            }
+            return item;
+        });
+        localStorage.setItem("hungryBirdsCart", JSON.stringify(leanCart));
     } catch (e) {
         console.warn("Failed to save cart to localStorage:", e);
     }
@@ -482,6 +490,131 @@ function renderMenuSkeleton(count = MENU_ITEMS_PER_CATEGORY) {
 }
 
 // ===== Firestore Menu =====
+const MENU_TEXT_FIELD_MASK = [
+    "name",
+    "displayName",
+    "title",
+    "itemName",
+    "price",
+    "sellingPrice",
+    "salePrice",
+    "customerPrice",
+    "categoryId",
+    "categoryID",
+    "categoryRef",
+    "category",
+    "websiteCategoryId",
+    "websiteCategory",
+    "recipeId",
+    "recipeID",
+    "recipeRef",
+    "description",
+    "desc",
+    "details",
+    "subtitle",
+    "active",
+    "isActive",
+    "available",
+    "isAvailable",
+    "published",
+    "isPublished",
+    "showOnWebsite",
+    "updatedAt"
+];
+const MENU_IMAGE_FIELD_MASK = ["imageUrl", "img", "image", "photoURL"];
+const menuImageCache = new Map();
+const menuImageInflight = new Map();
+
+function buildMenuImageUrl(itemId, versionToken = "") {
+    const cleanId = String(itemId ?? "").trim();
+    if (!cleanId) return "";
+    const cleanVersion = String(versionToken ?? "")
+        .replace(/[^A-Za-z0-9._:-]/g, "")
+        .slice(0, 32);
+    return `/api/menu-image?id=${encodeURIComponent(cleanId)}${cleanVersion ? `&v=${encodeURIComponent(cleanVersion)}` : ""}`;
+}
+
+function getMenuCardImageUrl(item) {
+    if (!item || !item.id) return FALLBACK_SVG_IMAGE;
+    if (menuImageCache.has(item.id)) {
+        return menuImageCache.get(item.id) || FALLBACK_SVG_IMAGE;
+    }
+    const inlineSafe = getSafeImageUrl(item.img);
+    if (inlineSafe) return inlineSafe;
+    return buildMenuImageUrl(item.id, item.imgVersion) || FALLBACK_SVG_IMAGE;
+}
+
+async function fetchMenuItemImageViaRest(itemId) {
+    const cleanId = String(itemId ?? "").trim();
+    if (!cleanId) return "";
+    if (menuImageCache.has(cleanId)) {
+        return menuImageCache.get(cleanId) || "";
+    }
+    if (menuImageInflight.has(cleanId)) {
+        return menuImageInflight.get(cleanId);
+    }
+
+    const promise = (async () => {
+        const params = new URLSearchParams({ key: firebaseConfig.apiKey });
+        for (const field of MENU_IMAGE_FIELD_MASK) {
+            params.append("mask.fieldPaths", field);
+        }
+        const docUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(firebaseConfig.projectId)}/databases/(default)/documents/menu/${encodeURIComponent(cleanId)}?${params.toString()}`;
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 10000);
+        try {
+            const response = await fetch(docUrl, {
+                method: "GET",
+                cache: "default",
+                signal: controller.signal
+            });
+            if (!response.ok) {
+                menuImageCache.set(cleanId, "");
+                return "";
+            }
+            const payload = await response.json();
+            const parsed = parseFirestoreRestDoc(payload);
+            const rawImg = parsed
+                ? firstDefined(parsed.data, MENU_IMAGE_FIELD_MASK, "")
+                : "";
+            const safeImg = getSafeImageUrl(rawImg);
+            menuImageCache.set(cleanId, safeImg);
+            return safeImg;
+        } catch {
+            return "";
+        } finally {
+            clearTimeout(timer);
+            menuImageInflight.delete(cleanId);
+        }
+    })();
+
+    menuImageInflight.set(cleanId, promise);
+    return promise;
+}
+
+function attachMenuImageFallback(imgEl, item) {
+    if (!imgEl) return;
+    imgEl.dataset.imageFallbackTried = "";
+    imgEl.onerror = async () => {
+        const currentSrc = imgEl.getAttribute("src") || "";
+        if (
+            item &&
+            item.id &&
+            imgEl.dataset.imageFallbackTried !== "1" &&
+            currentSrc.startsWith("/api/menu-image")
+        ) {
+            imgEl.dataset.imageFallbackTried = "1";
+            const resolved = await fetchMenuItemImageViaRest(item.id);
+            if (resolved) {
+                imgEl.src = resolved;
+                return;
+            }
+        }
+        imgEl.onerror = null;
+        imgEl.src = FALLBACK_SVG_IMAGE;
+    };
+}
+
 function firstDefined(data, keys, fallback = "") {
     return keys.reduce(
         (value, key) => value ?? data[key],
@@ -579,6 +712,9 @@ function buildWebsiteCatalog(categoryRecords = [], menuRecords = []) {
                     ["imageUrl", "img", "image", "photoURL"],
                     ""
                 ),
+                imgVersion: String(record?.updateTime || data.updatedAt || "")
+                    .replace(/[^A-Za-z0-9]/g, "")
+                    .slice(0, 20),
                 _rawData: data
             };
         })
@@ -666,10 +802,14 @@ function parseFirestoreRestDoc(restDoc) {
     for (const [key, rawVal] of Object.entries(fields)) {
         data[key] = fromFirestoreRestValue(rawVal);
     }
-    return { id, data };
+    return {
+        id,
+        data,
+        updateTime: typeof restDoc.updateTime === "string" ? restDoc.updateTime : ""
+    };
 }
 
-async function fetchCollectionViaRest(collectionName, pageSize = 300) {
+async function fetchCollectionViaRest(collectionName, pageSize = 300, fieldMask = []) {
     const docs = [];
     let pageToken = "";
     const baseUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(firebaseConfig.projectId)}/databases/(default)/documents/${encodeURIComponent(collectionName)}`;
@@ -679,6 +819,11 @@ async function fetchCollectionViaRest(collectionName, pageSize = 300) {
             pageSize: String(pageSize),
             key: firebaseConfig.apiKey
         });
+        if (Array.isArray(fieldMask)) {
+            for (const fieldPath of fieldMask) {
+                if (fieldPath) params.append("mask.fieldPaths", fieldPath);
+            }
+        }
         if (pageToken) params.set("pageToken", pageToken);
 
         const controller = new AbortController();
@@ -750,7 +895,7 @@ async function loadMenuFromFirestore() {
     try {
         const [restCategories, restMenu] = await Promise.all([
             fetchCollectionViaRest("categories", 100),
-            fetchCollectionViaRest("menu", 300)
+            fetchCollectionViaRest("menu", 300, MENU_TEXT_FIELD_MASK)
         ]);
         categoryRecords = restCategories;
         menuRecords = restMenu;
@@ -1130,7 +1275,7 @@ function createMenuCard(item, index) {
 
     const safeId = escapeHTML(item.id);
     const safeName = escapeHTML(item.name);
-    const imgSrc = item.img || FALLBACK_SVG_IMAGE;
+    const imgSrc = getMenuCardImageUrl(item);
 
     card.innerHTML = `
         <button
@@ -1145,6 +1290,7 @@ function createMenuCard(item, index) {
                 alt="${safeName}"
                 loading="lazy"
                 decoding="async"
+                fetchpriority="${index < 4 ? "auto" : "low"}"
                 class="w-full h-32 sm:h-48 lg:h-52 object-cover"
             >
         </button>
@@ -1171,14 +1317,7 @@ function createMenuCard(item, index) {
     `;
 
     const image = card.querySelector("img");
-
-    image.addEventListener(
-        "error",
-        () => {
-            image.src = FALLBACK_SVG_IMAGE;
-        },
-        { once: true }
-    );
+    attachMenuImageFallback(image, item);
 
     requestAnimationFrame(() => {
         card.classList.add("is-visible");
@@ -2775,11 +2914,9 @@ function openItemDetailModal(id) {
 
     const imgEl = $("itemDetailImage");
     if (imgEl) {
-        imgEl.src = item.img || FALLBACK_SVG_IMAGE;
+        imgEl.src = getMenuCardImageUrl(item);
         imgEl.alt = item.name;
-        imgEl.addEventListener("error", () => {
-            imgEl.src = FALLBACK_SVG_IMAGE;
-        }, { once: true });
+        attachMenuImageFallback(imgEl, item);
     }
     if ($("itemDetailCategory")) $("itemDetailCategory").textContent = categoryName;
     if ($("itemDetailTitle")) $("itemDetailTitle").textContent = item.name;

@@ -35,6 +35,12 @@
         href="assets/logo.png"
     >
 
+    <!-- Resource Hints & Hero Preload -->
+    <link rel="preconnect" href="https://firestore.googleapis.com">
+    <link rel="preconnect" href="https://www.gstatic.com" crossorigin>
+    <link rel="preconnect" href="https://cdnjs.cloudflare.com" crossorigin>
+    <link rel="preload" as="image" href="assets/hero-feast.jpg" fetchpriority="high">
+
     <!-- Brand Typography -->
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
@@ -140,6 +146,9 @@
                     <img
                         src="assets/logo.png"
                         alt="Hungry Birds rooster chef logo"
+                        width="40"
+                        height="46"
+                        decoding="async"
                         class="w-10 h-10 sm:w-11 sm:h-11 object-contain drop-shadow-sm shrink-0"
                     >
 
@@ -712,6 +721,9 @@
                     <img
                         src="assets/hero-feast.jpg"
                         alt="Sizzling Pakistani Chicken Karrahi, charcoal BBQ tikka with garlic naan, and crispy double Zinger burger on a warm wood table"
+                        width="1080"
+                        height="806"
+                        fetchpriority="high"
                         class="w-full h-[210px] sm:h-[280px] lg:h-[330px] object-cover"
                         decoding="async"
                     >
@@ -968,6 +980,10 @@
                     <img
                         src="assets/logo.png"
                         alt="Hungry Birds mark"
+                        width="48"
+                        height="55"
+                        loading="lazy"
+                        decoding="async"
                         class="h-11 w-11 sm:h-12 sm:w-12 rounded-full bg-brand-cream p-1 object-contain shadow-md shrink-0"
                     >
                     <div>
@@ -2672,6 +2688,10 @@
                         <img
                             src="assets/logo.png"
                             alt="Hungry Birds rooster chef logo"
+                            width="48"
+                            height="55"
+                            loading="lazy"
+                            decoding="async"
                             class="h-12 w-12 rounded-2xl bg-brand-cream p-1 object-contain shadow-md shrink-0"
                         >
                         <div>

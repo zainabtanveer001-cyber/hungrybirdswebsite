@@ -70,6 +70,7 @@ function loadAppLogic(initialState = {}) {
     'getOrderTimestampMs',
     'buildCategoryMenuSections',
     'filterMenuItemsByQuery',
+    'buildMenuImageUrl',
   ];
   const snippets = fnNames.map((n) => extractFunctionSource(appJs, n)).join('\n\n');
   const elements = initialState.elements || {};
@@ -546,7 +547,7 @@ test('US-3 / US-8 | TC-039 [AUD-014 / AUD-015 / AUD-022]: JS modules parse clean
     [
       '--experimental-vm-modules',
       '-e',
-      "import('node:vm').then(async({SourceTextModule,Script})=>{const fs=await import('node:fs');for(const f of ['firebase-config.js','appwebsite.js','adminwebsite.js','ai-assistant.js']){new SourceTextModule(fs.readFileSync(f,'utf8'));}for(const s of ['sw-register.js','sw.js','api/chat.js','api/_lib/gemini-assistant.js']){new Script(fs.readFileSync(s,'utf8'));}})",
+      "import('node:vm').then(async({SourceTextModule,Script})=>{const fs=await import('node:fs');for(const f of ['firebase-config.js','appwebsite.js','adminwebsite.js','ai-assistant.js']){new SourceTextModule(fs.readFileSync(f,'utf8'));}for(const s of ['sw-register.js','sw.js','api/chat.js','api/_lib/gemini-assistant.js','api/menu-image.js','api/_lib/menu-image.js']){new Script(fs.readFileSync(s,'utf8'));}})",
     ],
     { cwd: ROOT, stdio: 'pipe' }
   );
@@ -596,9 +597,9 @@ test('US-7 | TC-040: firestore.rules preserves all 16 POS collections, uppercase
   assert.equal(rulesText.includes("orderId == 'setting_ownerPinHash' ? isAdmin() : isStaff()"), true);
 });
 
-test('US-8 | TC-041: sw-register.js heals legacy pre-v18 caches before module boot, sw.js v18 skips cross-origin & /api/ requests, and vercel.json omits conflicting outputDirectory', () => {
+test('US-8 | TC-041: sw-register.js heals legacy pre-v19 caches before module boot, sw.js v19 skips cross-origin & /api/ requests, and vercel.json omits conflicting outputDirectory', () => {
   const swRegisterJs = readRepoFile('sw-register.js');
-  assert.equal(swRegisterJs.includes('hungrybirds-cache-v18'), true);
+  assert.equal(swRegisterJs.includes('hungrybirds-cache-v19'), true);
   assert.equal(swRegisterJs.includes('caches.delete'), true);
   assert.equal(swRegisterJs.includes('reg.unregister()'), true);
   assert.equal(swRegisterJs.includes('updateViaCache: "none"'), true);
@@ -607,7 +608,7 @@ test('US-8 | TC-041: sw-register.js heals legacy pre-v18 caches before module bo
   const appModIdx = indexHtml.indexOf('src="appwebsite.js"');
   assert.equal(swRegIdx !== -1 && swRegIdx < appModIdx, true, 'sw-register.js must load before appwebsite.js in index.html');
 
-  assert.equal(swJs.includes("CACHE_NAME = 'hungrybirds-cache-v18'"), true);
+  assert.equal(swJs.includes("CACHE_NAME = 'hungrybirds-cache-v19'"), true);
   assert.equal(swJs.includes('url.origin !== self.location.origin'), true);
   assert.equal(swJs.includes("url.pathname.startsWith('/api/')"), true);
   assert.equal(swJs.includes("cache: 'no-cache'"), true);
@@ -2088,4 +2089,240 @@ test('US-9 | TC-058: Admin banner uploader supports incremental multi-image sele
 
   const compressFn = extractFunctionSource(adminJs, 'compressImageForFirestore');
   assert.equal(compressFn.includes('[1280, 0.82]'), true, 'compressImageForFirestore should preserve up to 1280px HD width when budget permits');
+});
+
+test('US-PERF-1..3 | TC-059: Menu masks heavy base64 images on initial REST fetch, serves Edge-cached binary dish images via /api/menu-image, and optimizes static assets', async () => {
+  const { createRequire } = await import('node:module');
+  const require = createRequire(import.meta.url);
+  const {
+    isValidMenuDocId,
+    isValidVersionToken,
+    parseRasterDataUrl,
+    isSafeExternalImageUrl,
+    isHiddenMenuFields,
+    extractRawImageFromFields,
+  } = require('../api/_lib/menu-image.js');
+  const { handleMenuImageRequest } = require('../api/menu-image.js');
+
+  assert.equal(isValidMenuDocId('MENU_1788464649792'), true);
+  assert.equal(isValidMenuDocId('../etc/passwd'), false);
+  assert.equal(isValidMenuDocId(''), false);
+  assert.equal(isValidVersionToken('20261201T234830Z'), true);
+  assert.equal(isValidVersionToken('bad token?'), false);
+
+  assert.equal(isSafeExternalImageUrl('https://cdn.example.com/burger.jpg'), 'https://cdn.example.com/burger.jpg');
+  assert.equal(isSafeExternalImageUrl('http://insecure.example.com/a.jpg'), '');
+  assert.equal(isSafeExternalImageUrl('javascript:alert(1)'), '');
+
+  assert.equal(parseRasterDataUrl('data:image/svg+xml;base64,PHN2Zz4='), null);
+  assert.equal(parseRasterDataUrl('data:text/html;base64,PGI+aGk8L2I+'), null);
+  const sampleJpegBytes = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46]);
+  const sampleDataUrl = `data:image/jpeg;base64,${sampleJpegBytes.toString('base64')}`;
+  const parsedRaster = parseRasterDataUrl(sampleDataUrl);
+  assert.equal(parsedRaster.contentType, 'image/jpeg');
+  assert.equal(Buffer.compare(parsedRaster.buffer, sampleJpegBytes), 0);
+
+  assert.equal(isHiddenMenuFields({ showOnWebsite: { booleanValue: false } }), true);
+  assert.equal(isHiddenMenuFields({ showOnWebsite: { booleanValue: true } }), false);
+  assert.equal(extractRawImageFromFields({ imageUrl: { stringValue: sampleDataUrl } }), sampleDataUrl);
+
+  function createMockRes() {
+    const out = { statusCode: 200, headers: {}, body: null };
+    return {
+      out,
+      setHeader(k, v) {
+        out.headers[k] = v;
+      },
+      status(code) {
+        out.statusCode = code;
+        return this;
+      },
+      send(body) {
+        out.body = body;
+        return out;
+      },
+      end(body) {
+        if (body !== undefined) out.body = body;
+        return out;
+      },
+      writeHead(code, hdrs) {
+        out.statusCode = code;
+        Object.assign(out.headers, hdrs || {});
+      },
+    };
+  }
+
+  // POST rejected with 405
+  const postRes = createMockRes();
+  await handleMenuImageRequest({ method: 'POST', url: '/api/menu-image?id=MENU_1' }, postRes);
+  assert.equal(postRes.out.statusCode, 405);
+
+  // Invalid ID rejected with 400 & no-store
+  const badIdRes = createMockRes();
+  await handleMenuImageRequest({ method: 'GET', url: '/api/menu-image?id=../bad' }, badIdRes);
+  assert.equal(badIdRes.out.statusCode, 400);
+  assert.equal(badIdRes.out.headers['Cache-Control'], 'no-store');
+
+  // Invalid version rejected with 400
+  const badVerRes = createMockRes();
+  await handleMenuImageRequest({ method: 'GET', url: '/api/menu-image?id=MENU_1&v=bad%20ver' }, badVerRes);
+  assert.equal(badVerRes.out.statusCode, 400);
+
+  // Missing doc returns 404 with short public cache
+  const notFoundRes = createMockRes();
+  await handleMenuImageRequest(
+    { method: 'GET', url: '/api/menu-image?id=MENU_MISSING' },
+    notFoundRes,
+    { fetchImpl: async () => ({ status: 404, ok: false }) }
+  );
+  assert.equal(notFoundRes.out.statusCode, 404);
+  assert.equal(notFoundRes.out.headers['Cache-Control'], 'public, max-age=300, s-maxage=300');
+
+  // Hidden POS-only doc returns 404
+  const hiddenRes = createMockRes();
+  await handleMenuImageRequest(
+    { method: 'GET', url: '/api/menu-image?id=MENU_HIDDEN' },
+    hiddenRes,
+    {
+      fetchImpl: async () => ({
+        status: 200,
+        ok: true,
+        json: async () => ({
+          fields: {
+            showOnWebsite: { booleanValue: false },
+            imageUrl: { stringValue: sampleDataUrl },
+          },
+        }),
+      }),
+    }
+  );
+  assert.equal(hiddenRes.out.statusCode, 404);
+
+  // Unsafe SVG data URL rejected as 404
+  const svgRes = createMockRes();
+  await handleMenuImageRequest(
+    { method: 'GET', url: '/api/menu-image?id=MENU_SVG' },
+    svgRes,
+    {
+      fetchImpl: async () => ({
+        status: 200,
+        ok: true,
+        json: async () => ({
+          fields: {
+            imageUrl: { stringValue: 'data:image/svg+xml;base64,PHN2Zy8+' },
+          },
+        }),
+      }),
+    }
+  );
+  assert.equal(svgRes.out.statusCode, 404);
+
+  // Valid raster data URL returns binary 200 with ETag & Edge cache headers
+  const okRes = createMockRes();
+  await handleMenuImageRequest(
+    { method: 'GET', url: '/api/menu-image?id=MENU_1&v=20261201', headers: {} },
+    okRes,
+    {
+      fetchImpl: async () => ({
+        status: 200,
+        ok: true,
+        json: async () => ({
+          fields: {
+            showOnWebsite: { booleanValue: true },
+            imageUrl: { stringValue: sampleDataUrl },
+          },
+        }),
+      }),
+    }
+  );
+  assert.equal(okRes.out.statusCode, 200);
+  assert.equal(okRes.out.headers['Content-Type'], 'image/jpeg');
+  assert.equal(okRes.out.headers['X-Content-Type-Options'], 'nosniff');
+  assert.equal(okRes.out.headers['Cache-Control'].includes('s-maxage=86400'), true);
+  assert.ok(okRes.out.headers.ETag);
+  assert.equal(Buffer.isBuffer(okRes.out.body), true);
+  assert.equal(Buffer.compare(okRes.out.body, sampleJpegBytes), 0);
+
+  // Matching ETag returns 304 Not Modified
+  const notModRes = createMockRes();
+  await handleMenuImageRequest(
+    { method: 'GET', url: '/api/menu-image?id=MENU_1', headers: { 'if-none-match': okRes.out.headers.ETag } },
+    notModRes,
+    {
+      fetchImpl: async () => ({
+        status: 200,
+        ok: true,
+        json: async () => ({ fields: { imageUrl: { stringValue: sampleDataUrl } } }),
+      }),
+    }
+  );
+  assert.equal(notModRes.out.statusCode, 304);
+
+  // HEAD request returns 200 with empty body
+  const headRes = createMockRes();
+  await handleMenuImageRequest(
+    { method: 'HEAD', url: '/api/menu-image?id=MENU_1', headers: {} },
+    headRes,
+    {
+      fetchImpl: async () => ({
+        status: 200,
+        ok: true,
+        json: async () => ({ fields: { imageUrl: { stringValue: sampleDataUrl } } }),
+      }),
+    }
+  );
+  assert.equal(headRes.out.statusCode, 200);
+  assert.equal(headRes.out.body, null);
+
+  // HTTPS Storage URL redirects cleanly
+  const redirRes = createMockRes();
+  await handleMenuImageRequest(
+    { method: 'GET', url: '/api/menu-image?id=MENU_EXT', headers: {} },
+    redirRes,
+    {
+      fetchImpl: async () => ({
+        status: 200,
+        ok: true,
+        json: async () => ({ fields: { imageUrl: { stringValue: 'https://firebasestorage.googleapis.com/v0/b/x/o/y.jpg' } } }),
+      }),
+    }
+  );
+  assert.equal(redirRes.out.statusCode, 302);
+  assert.equal(redirRes.out.headers.Location, 'https://firebasestorage.googleapis.com/v0/b/x/o/y.jpg');
+
+  // Upstream failure returns 502 with no-store
+  const errRes = createMockRes();
+  await handleMenuImageRequest(
+    { method: 'GET', url: '/api/menu-image?id=MENU_1', headers: {} },
+    errRes,
+    { fetchImpl: async () => { throw new Error('upstream timeout'); } }
+  );
+  assert.equal(errRes.out.statusCode, 502);
+  assert.equal(errRes.out.headers['Cache-Control'], 'no-store');
+
+  // App catalog mask excludes imageUrl/recipes & builds cache-busted /api/menu-image URLs
+  const { buildMenuImageUrl } = loadAppLogic();
+  assert.equal(buildMenuImageUrl('MENU_1', '2026-12-01T10:00Z'), '/api/menu-image?id=MENU_1&v=2026-12-01T10%3A00Z');
+  assert.equal(buildMenuImageUrl(''), '');
+
+  const maskMatch = appJs.match(/const MENU_TEXT_FIELD_MASK\s*=\s*\[([\s\S]*?)\];/);
+  assert.ok(maskMatch, 'MENU_TEXT_FIELD_MASK must exist in appwebsite.js');
+  const maskBody = maskMatch[1];
+  for (const requiredField of ['name', 'price', 'categoryId', 'websiteCategoryId', 'showOnWebsite', 'recipeId', 'updatedAt']) {
+    assert.equal(maskBody.includes(`"${requiredField}"`), true, `MENU_TEXT_FIELD_MASK missing ${requiredField}`);
+  }
+  assert.equal(maskBody.includes('"imageUrl"'), false, 'MENU_TEXT_FIELD_MASK must exclude heavy base64 imageUrl');
+  assert.equal(maskBody.includes('"recipes"'), false, 'MENU_TEXT_FIELD_MASK must exclude POS recipes array');
+  assert.equal(appJs.includes('fetchCollectionViaRest("menu", 300, MENU_TEXT_FIELD_MASK)'), true);
+
+  // Optimized assets & performance hints
+  const logoStat = fs.statSync(path.join(ROOT, 'assets', 'logo.png'));
+  const heroStat = fs.statSync(path.join(ROOT, 'assets', 'hero-feast.jpg'));
+  assert.equal(logoStat.size < 80 * 1024, true, `assets/logo.png must be < 80 KB (got ${logoStat.size})`);
+  assert.equal(heroStat.size < 160 * 1024, true, `assets/hero-feast.jpg must be < 160 KB (got ${heroStat.size})`);
+  assert.equal(indexHtml.includes('rel="preconnect" href="https://firestore.googleapis.com"'), true);
+  assert.equal(/<img[\s\S]*?src="assets\/hero-feast\.jpg"[\s\S]*?fetchpriority="high"/.test(indexHtml), true);
+
+  const srcTailwind = readRepoFile('src/tailwind.css');
+  assert.equal(srcTailwind.includes('content-visibility: auto'), true);
 });
